@@ -544,7 +544,7 @@ pub mod tests {
         let bundles: Vec<_> = ["diamond3", "j49", "diamond"]
             .iter()
             .map(|device| {
-                let path = dir.join(format!("unfr0zen-ota-{device}-v0.6.0-rc2.tgz"));
+                let path = dir.join(format!("unfr0zen-ota-{device}-v0.6.7-3-gabc1234.tgz"));
                 std::fs::write(&path, [&GZIP[..], device.as_bytes()].concat()).unwrap();
                 path
             })
@@ -553,9 +553,9 @@ pub mod tests {
         assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
         let index: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("unfr0zen-zigbee-ota.json")).unwrap()).unwrap();
-        let version = crate::update::matter_version("v0.6.0-rc2");
+        let version = crate::update::matter_version("v0.6.7-3-gabc1234");
         for (device, entry) in ["diamond3", "j49", "diamond"].iter().zip(index.as_array().unwrap()) {
-            let name = format!("unfr0zen-{device}-v0.6.0-rc2.ota");
+            let name = format!("unfr0zen-{device}-v0.6.7-3-gabc1234.ota");
             let package = std::fs::read(dir.join(&name)).unwrap();
             let bundle = [&GZIP[..], device.as_bytes()].concat();
             // Whole, as MQTT and Matter take it.
@@ -568,7 +568,7 @@ pub mod tests {
             assert_eq!((header.manufacturer, header.image_type, header.version), (0x10D6, product(device), version));
             assert_eq!(header.total as usize, image.len());
             assert_eq!(read_zigbee(image, 65).unwrap(), bundle, "{device} over Zigbee");
-            let url = format!("https://github.com/unfr0zen/unfr0zen/releases/download/v0.6.0-rc2/{name}");
+            let url = format!("https://github.com/ninthsword/unfr0zen/releases/download/v0.6.7-3-gabc1234/{name}");
             assert_eq!(package_url(&image[..ZIGBEE_HEAD.min(image.len())]), Some(Some(url.clone())));
             // Zigbee2MQTT's index entry for it.
             assert_eq!(entry["url"], url);

@@ -24,7 +24,7 @@ import re
 import struct
 from pathlib import Path
 
-REPOSITORY = "unfr0zen/unfr0zen"
+REPOSITORY = "ninthsword/unfr0zen"
 VENDOR = 0xFFF1
 PRODUCTS = {"diamond3": 0x8001, "j49": 0x8002, "diamond": 0x8003, "onyx": 0x8004}
 FILE_ID = 0x1BEEF11E
@@ -39,14 +39,15 @@ INDEX = "unfr0zen-zigbee-ota.json"
 
 
 def matter_version(tag):
-    """vMAJOR.MINOR.PATCH a byte each, then -rcN as N, the release as 128."""
-    m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)(?:-rc(\d+))?", tag)
+    """vMAJOR.MINOR.PATCH a byte each, then -rcN as N, the release as 128 and
+    this fork's -N-gHASH releases, N commits past it, as 128 + N."""
+    m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)(?:-rc(\d+)|-(\d+)-g[0-9a-f]+)?", tag)
     if not m:
-        raise SystemExit(f"package: {tag} is not vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rcN")
+        raise SystemExit(f"package: {tag} is not vMAJOR.MINOR.PATCH, -rcN or -N-gHASH")
     major, minor, patch = (int(n) for n in m.groups()[:3])
     if max(major, minor, patch) > 255:
         raise SystemExit(f"package: {tag} does not fit a Matter version")
-    last = min(int(m[4]), 127) if m[4] else 128
+    last = min(int(m[4]), 127) if m[4] else 128 + min(int(m[5] or 0), 127)
     return major << 24 | minor << 16 | patch << 8 | last
 
 
