@@ -54,8 +54,46 @@ fn float(arg: &str) -> Option<f64> {
     arg.parse::<f64>().ok().filter(|f| f.is_finite())
 }
 
-fn round_temperature_step(c: f64, limits: Option<(f64, f64)>, fahrenheit: bool) -> f64 {
-    if fahrenheit {
+/// What the setpoints are rounded to: the steps of the unit's screen, half
+/// degrees in °C and whole ones in °F, or without the stock rounding
+/// (rounding.rs) tenths in °C, which nlclient takes as they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    Fahrenheit,
+    Half,
+    Tenth,
+}
+
+impl Step {
+    pub(crate) fn screen(fahrenheit: bool) -> Step {
+        if fahrenheit {
+            Step::Fahrenheit
+        } else {
+            Step::Half
+        }
+    }
+
+    /// The setpoints', with the stock rounding or without.
+    pub(crate) fn of(fahrenheit: bool, rounded: bool) -> Step {
+        if fahrenheit || rounded {
+            Step::screen(fahrenheit)
+        } else {
+            Step::Tenth
+        }
+    }
+
+    /// In the unit's own scale.
+    pub(crate) fn degrees(self) -> f64 {
+        match self {
+            Step::Fahrenheit => 1.0,
+            Step::Half => 0.5,
+            Step::Tenth => 0.1,
+        }
+    }
+}
+
+fn round_temperature_step(c: f64, limits: Option<(f64, f64)>, step: Step) -> f64 {
+    if step == Step::Fahrenheit {
         let degrees = to_fahrenheit(c).round();
         let degrees = match limits {
             Some((low, high)) => degrees.clamp(to_fahrenheit(low).ceil(), to_fahrenheit(high).floor()),
@@ -63,31 +101,42 @@ fn round_temperature_step(c: f64, limits: Option<(f64, f64)>, fahrenheit: bool) 
         };
         (to_celsius(degrees) * 100_000.0).round() / 100_000.0
     } else {
-        let halves = (c * 2.0).round();
-        let halves = match limits {
-            Some((low, high)) => halves.clamp((low * 2.0).ceil(), (high * 2.0).floor()),
-            None => halves,
+        let per_degree = if step == Step::Tenth { 10.0 } else { 2.0 };
+        let steps = (c * per_degree).round();
+        let steps = match limits {
+            Some((low, high)) => steps.clamp((low * per_degree).ceil(), (high * per_degree).floor()),
+            None => steps,
         };
-        halves / 2.0
+        steps / per_degree
     }
 }
 
 /// A temperature in °C rounded to the unit's steps: half degrees in °C,
 /// whole degrees in °F (given in °C, as nlclient stores them).
 pub(crate) fn round_temperature(c: f64, fahrenheit: bool) -> f64 {
-    round_temperature_step(c, None, fahrenheit)
+    round_setpoint(c, Step::screen(fahrenheit))
+}
+
+/// A setpoint in °C rounded to `step`.
+pub(crate) fn round_setpoint(c: f64, step: Step) -> f64 {
+    round_temperature_step(c, None, step)
 }
 
 /// A temperature in °C rounded to the unit's steps inside `(low, high)`.
 pub(crate) fn round_temperature_in(c: f64, limits: (f64, f64), fahrenheit: bool) -> f64 {
-    round_temperature_step(c, Some(limits), fahrenheit)
+    round_temperature_step(c, Some(limits), Step::screen(fahrenheit))
 }
 
 /// A temperature in °C within (low, high), to the unit's steps.
 pub(crate) fn temperature(arg: &str, limits: (f64, f64), fahrenheit: bool) -> Result<f64, String> {
+    setpoint(arg, limits, Step::screen(fahrenheit))
+}
+
+/// A setpoint in °C within (low, high), to `step`.
+pub(crate) fn setpoint(arg: &str, limits: (f64, f64), step: Step) -> Result<f64, String> {
     let (low, high) = limits;
     match float(arg) {
-        Some(t) if (low..=high).contains(&t) => Ok(round_temperature_in(t, limits, fahrenheit)),
+        Some(t) if (low..=high).contains(&t) => Ok(round_temperature_step(t, Some(limits), step)),
         _ => Err(format!("expected a temperature, {low}-{high} °C")),
     }
 }
@@ -150,6 +199,11 @@ impl Bridge {
         self.store
             .get(&format!("device.{}", self.serial))
             .is_some_and(|o| o.value.get("temperature_scale").and_then(Value::as_str) == Some("F"))
+    }
+
+    /// What the setpoints written and reported are rounded to.
+    pub(crate) fn setpoint_step(&self) -> Step {
+        Step::of(self.fahrenheit(), self.rounding.rounded())
     }
 
     /// Applies one command, from MQTT, Matter or Zigbee (`from`, for the log).
@@ -449,6 +503,7 @@ impl Bridge {
                     &self.serial,
                     chrono::Utc::now().timestamp(),
                     crate::thermostat::setpoint_change::Source::External,
+                    self.rounding.rounded(),
                 )?;
             }
             if objects[&expected.key].value != native || objects.get(&shared_key).is_some_and(|o| o.value != shared) {
@@ -528,7 +583,7 @@ impl Bridge {
             }
 
             "target" | "target_low" | "target_high" => {
-                let t = temperature(arg, SETPOINT, self.fahrenheit())?;
+                let t = setpoint(arg, SETPOINT, self.setpoint_step())?;
                 let field = match name {
                     "target" => "target_temperature",
                     "target_low" => "target_temperature_low",
@@ -1110,6 +1165,29 @@ mod tests {
         ] {
             assert!(b.fields(name, arg).is_err(), "{name} {arg} accepted");
         }
+    }
+
+    #[test]
+    fn without_the_stock_rounding_setpoints_are_taken_to_the_tenth() {
+        let b = test_bridge();
+        let written = |name: &str, arg: &str, field: &str| b.fields(name, arg).unwrap().unwrap().1[field].clone();
+        assert_eq!(written("target", "22.8", "target_temperature"), num(23.0));
+        b.apply("mqtt", "stock_temperature_rounding", "OFF").unwrap();
+        for (name, arg, field, want) in [
+            ("target", "22.8", "target_temperature", 22.8),
+            ("target", "22.84", "target_temperature", 22.8),
+            ("target", "4.5", "target_temperature", 4.5),
+            ("target", "35.0", "target_temperature", 35.0),
+            ("target_low", "19.3", "target_temperature_low", 19.3),
+            ("target_high", "24.7", "target_temperature_high", 24.7),
+            // The other temperatures keep the screen's steps.
+            ("temperature_lock_low", "20.3", LOCK_LOW, 20.5),
+            ("away_temperature_low", "18.8", "away_temperature_low", 19.0),
+        ] {
+            assert_eq!(written(name, arg, field), num(want), "{name} {arg}");
+        }
+        b.store.merge("device.S", &fields! {"temperature_scale" => "F"}, 0, 0, true);
+        assert_eq!(written("target", "21.7778", "target_temperature"), num(21.66667), "whole °F still");
     }
 
     #[test]

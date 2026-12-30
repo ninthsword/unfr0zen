@@ -119,6 +119,8 @@ pub struct Store {
     /// to read a bucket.
     file: Mutex<u64>,
     dirty: Notify,
+    /// The bridge's choice, which the changes recorded are measured by.
+    pub(crate) rounding: Arc<crate::thermostat::rounding::Rounding>,
 }
 
 /// A held subscribe's place among the store's listeners; dropping it
@@ -176,7 +178,13 @@ impl Store {
             }
             logf!("store: loaded {} buckets from {}", inner.objects.len(), path.display());
         }
-        Arc::new(Store { path, inner: Mutex::new(inner), file: Mutex::new(0), dirty: Notify::new() })
+        Arc::new(Store {
+            path,
+            inner: Mutex::new(inner),
+            file: Mutex::new(0),
+            dirty: Notify::new(),
+            rounding: Arc::default(),
+        })
     }
 
     pub fn get(&self, key: &str) -> Option<Object> {
@@ -338,6 +346,7 @@ impl Store {
                         }
                     },
                     now,
+                    self.rounding.rounded(),
                 );
             }
             if from_device {
@@ -454,6 +463,7 @@ impl Store {
                         o,
                         |_, _| crate::thermostat::setpoint_change::Source::External,
                         now,
+                        self.rounding.rounded(),
                     );
                 }
                 let value_changed = old.is_none_or(|old| old.value != o.value);

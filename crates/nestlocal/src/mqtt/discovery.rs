@@ -12,7 +12,7 @@ use crate::logf;
 use crate::thermostat::bridge::{
     radiant_hours, wired_stages, Bridge, FAN_SCHEDULE_MINUTES, HOT_WATER_BOOST_MAX_MINUTES,
 };
-use crate::thermostat::commands::{AUX_LOCKOUT, COMPRESSOR_LOCKOUT, ECO_HIGH, ECO_LOW, HEAT_PUMP_BALANCE, LOCK};
+use crate::thermostat::commands::{Step, AUX_LOCKOUT, COMPRESSOR_LOCKOUT, ECO_HIGH, ECO_LOW, HEAT_PUMP_BALANCE, LOCK};
 use crate::thermostat::naming::Names;
 
 /// A paired sensor's entities: key, name, unit, device class, category.
@@ -113,10 +113,11 @@ impl Bridge {
         if can_heat && can_cool {
             modes.push("heat_cool");
         }
-        // The setpoint step the unit's screen takes; Home Assistant takes a
-        // step in its own unit, unconverted. Its precision, also in its own
-        // unit, is that step with the stock rounding, else its finest, 0.1.
-        let step = if sprint(dev.get("temperature_scale")) == "F" { 1.0 } else { 0.5 };
+        // The setpoints' step; Home Assistant takes a step in its own unit,
+        // unconverted. Its precision, also in its own unit, is that step with
+        // the stock rounding, else its finest, 0.1.
+        let fahrenheit = sprint(dev.get("temperature_scale")) == "F";
+        let step = Step::of(fahrenheit, self.rounding.rounded()).degrees();
         let precision = if self.rounding.rounded() { step } else { 0.1 };
         let mut climate = fields! {
             "state_topic" => Value::Null,

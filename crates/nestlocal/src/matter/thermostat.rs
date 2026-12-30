@@ -638,8 +638,8 @@ impl<'a> Thermostat<'a> {
     fn change(&self, heat: Option<i16>, cool: Option<i16>) -> Result<(), Error> {
         let view = self.nest.view();
         let mode = view.mode();
-        let fahrenheit = view.device_str("temperature_scale") == "F";
-        let step = |centi: i16| step_centi(centi, fahrenheit);
+        let unit = self.nest.bridge.setpoint_step();
+        let step = |centi: i16| step_centi(centi, unit);
         let (old_heat, old_cool) = self.regular_targets(&view);
         let (new_heat, new_cool) = self.apart(heat.map_or(old_heat, step), cool.map_or(old_cool, step), heat.is_none());
         // Off eco: the setpoints written are now the ones in force.
@@ -1217,8 +1217,8 @@ impl ClusterHandler for Thermostat<'_> {
 }
 
 /// A Matter temperature to the unit's steps, as the commands round it.
-fn step_centi(centi: i16, fahrenheit: bool) -> i16 {
-    crate::units::centi(crate::thermostat::commands::round_temperature(from_centi(centi), fahrenheit))
+fn step_centi(centi: i16, step: crate::thermostat::commands::Step) -> i16 {
+    crate::units::centi(crate::thermostat::commands::round_setpoint(from_centi(centi), step))
 }
 
 #[cfg(test)]
@@ -1667,6 +1667,20 @@ mod tests {
         assert_eq!(raise_lower(&t, Cool, 10).unwrap_err().code(), ErrorCode::InvalidCommand);
         raise_lower(&t, Both, 10).unwrap();
         assert_eq!(shared(&t, "target_temperature"), Some(21.0));
+    }
+
+    #[test]
+    fn without_the_stock_rounding_setpoint_writes_are_to_the_tenth() {
+        let t = thermostat(
+            fields! {"temperature_scale" => "C"},
+            fields! {"target_temperature_type" => "heat", "target_temperature" => 21.0, "can_heat" => true},
+        );
+        t.set_occupied_heating_setpoint(ctx(1), 2280).unwrap();
+        assert_eq!(shared(&t, "target_temperature"), Some(23.0));
+        t.nest.bridge.apply("matter", "stock_temperature_rounding", "OFF").unwrap();
+        t.set_occupied_heating_setpoint(ctx(1), 2280).unwrap();
+        assert_eq!(shared(&t, "target_temperature"), Some(22.8));
+        assert_eq!(t.occupied_heating_setpoint(ctx(1)).unwrap(), 2280);
     }
 
     #[test]

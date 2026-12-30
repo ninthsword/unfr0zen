@@ -1,7 +1,8 @@
 //! Whether the room and backplate temperatures go out as the unit's screen
 //! shows them (bridge::on_screen), the default, or as the unit measures
 //! them, to the hundredth of a degree: MQTT's stock_temperature_rounding.
-//! Without it, the external thermometer's reading also goes out as given
+//! Without it, the setpoints are also taken and given to the tenth in °C
+//! (commands::Step), and the external thermometer's reading goes out as given
 //! rather than to the tenth; a Nest Temperature Sensor sends only tenths.
 //! The choice is kept through restarts in its store, which holds "off"
 //! while rounding is off.

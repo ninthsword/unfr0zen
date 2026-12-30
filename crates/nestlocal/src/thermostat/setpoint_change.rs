@@ -8,7 +8,7 @@
 //! or screen) otherwise. A timed hold expiring resumes the week: the
 //! schedule's too.
 
-use crate::cloud::json::{number, Fields};
+use crate::cloud::json::{number, sprint, Fields};
 use crate::cloud::store::Object;
 use serde::{Deserialize, Serialize};
 
@@ -44,8 +44,8 @@ pub struct Change {
 const TARGETS: [&str; 3] = ["target_temperature", "target_temperature_low", "target_temperature_high"];
 
 /// The least change taken for a move. Moves are of the targets as the
-/// screen shows them (bridge::on_screen), which the protocols report: the
-/// dial's own targets fall between those steps.
+/// protocols report them (commands::Step): the dial's own targets fall
+/// between those steps.
 const STEP: f64 = 0.05;
 
 /// How long after a transition of the running week the unit's change to its
@@ -58,9 +58,12 @@ fn moved(before: Option<f64>, after: Option<f64>) -> Option<f64> {
 }
 
 /// The change of the first target that moved from `before` to `after`, as
-/// shown in the scale of the device bucket `dev`.
-pub fn amount(dev: &Fields, before: &Fields, after: &Fields) -> Option<i16> {
-    let shown = |f: &Fields, t: &str| crate::thermostat::bridge::on_screen(dev, f.get(t));
+/// reported in the scale of the device bucket `dev`, with the stock rounding
+/// (`rounded`) or without.
+pub fn amount(dev: &Fields, before: &Fields, after: &Fields, rounded: bool) -> Option<i16> {
+    use crate::thermostat::commands::{round_setpoint, Step};
+    let step = Step::of(sprint(dev.get("temperature_scale")) == "F", rounded);
+    let shown = |f: &Fields, t: &str| Some(crate::units::hundredths(round_setpoint(number(f.get(t))?, step)));
     TARGETS.iter().find_map(|t| {
         let delta = moved(shown(before, t), shown(after, t))?;
         Some((delta * 100.0).round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16)
@@ -68,8 +71,8 @@ pub fn amount(dev: &Fields, before: &Fields, after: &Fields) -> Option<i16> {
 }
 
 /// Records on `shared` a change of its targets from `before`, if one moved.
-pub fn record(dev: &Fields, before: &Fields, shared: &mut Object, source: Source, now: i64) {
-    if let Some(amount) = amount(dev, before, &shared.value) {
+pub fn record(dev: &Fields, before: &Fields, shared: &mut Object, source: Source, now: i64, rounded: bool) {
+    if let Some(amount) = amount(dev, before, &shared.value, rounded) {
         shared.setpoint_change = Some(Change { source, amount, at: now });
     }
 }
@@ -120,11 +123,12 @@ pub fn on_write(
     o: &mut Object,
     source: impl FnOnce(&Fields, Option<Change>) -> Source,
     now: i64,
+    rounded: bool,
 ) {
     if !o.key.starts_with("shared.") || old.setpoint_change != o.setpoint_change {
         return;
     }
-    if let Some(amount) = amount(dev, &old.value, &o.value) {
+    if let Some(amount) = amount(dev, &old.value, &o.value, rounded) {
         let source = source(&o.value, old.setpoint_change);
         o.setpoint_change = Some(Change { source, amount, at: now });
     }
@@ -154,29 +158,34 @@ mod tests {
         let c = fields! {"temperature_scale" => "C"};
         let before = fields! {"target_temperature" => 20.0, "target_temperature_low" => 18.0};
         assert_eq!(
-            amount(&c, &before, &fields! {"target_temperature" => 21.5, "target_temperature_low" => 18.0}),
+            amount(&c, &before, &fields! {"target_temperature" => 21.5, "target_temperature_low" => 18.0}, true),
             Some(150)
         );
         assert_eq!(
-            amount(&c, &before, &fields! {"target_temperature" => 20.0, "target_temperature_low" => 17.5}),
+            amount(&c, &before, &fields! {"target_temperature" => 20.0, "target_temperature_low" => 17.5}, true),
             Some(-50)
         );
         assert_eq!(
-            amount(&c, &before, &fields! {"target_temperature" => 20.01, "target_temperature_low" => 18.0}),
+            amount(&c, &before, &fields! {"target_temperature" => 20.01, "target_temperature_low" => 18.0}, true),
             None
         );
         assert_eq!(
-            amount(&c, &before, &fields! {"target_temperature_low" => 18.0}),
+            amount(&c, &before, &fields! {"target_temperature_low" => 18.0}, true),
             None,
             "a target gone is no change"
         );
         // The dial's targets fall between the screen's steps.
         let dial = |t: f64| fields! {"target_temperature" => t};
-        assert_eq!(amount(&c, &dial(19.636), &dial(19.976)), Some(50), "19.5 to 20 on the screen");
-        assert_eq!(amount(&c, &dial(19.976), &dial(20.2)), None, "20 on the screen both times");
+        assert_eq!(amount(&c, &dial(19.636), &dial(19.976), true), Some(50), "19.5 to 20 on the screen");
+        assert_eq!(amount(&c, &dial(19.976), &dial(20.2), true), None, "20 on the screen both times");
         let f = fields! {"temperature_scale" => "F"};
-        assert_eq!(amount(&f, &dial(20.0), &dial(20.4)), Some(56), "68 to 69 °F");
-        assert_eq!(amount(&f, &dial(20.0), &dial(20.2)), None, "68 °F both times");
+        assert_eq!(amount(&f, &dial(20.0), &dial(20.4), true), Some(56), "68 to 69 °F");
+        assert_eq!(amount(&f, &dial(20.0), &dial(20.2), true), None, "68 °F both times");
+        // Without the stock rounding they are reported to the tenth in °C.
+        assert_eq!(amount(&c, &dial(22.8), &dial(22.89453), false), Some(10), "22.8 to 22.9");
+        assert_eq!(amount(&c, &dial(21.2), &dial(21.3), false), Some(10), "not the half degree the screen moves");
+        assert_eq!(amount(&c, &dial(22.88), &dial(22.92), false), None, "22.9 both times");
+        assert_eq!(amount(&f, &dial(20.0), &dial(20.2), false), None, "whole °F still");
     }
 
     #[test]
