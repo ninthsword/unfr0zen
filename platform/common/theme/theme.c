@@ -38,6 +38,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "tenths.h"
+
 #define BINDINGS          "/etc/unfr0zen/theme.bindings"
 /* On the scratch volume, with the themes (unfr0zen-core's common::scratch);
  * when it is gone the dial stays stock. */
@@ -172,6 +174,8 @@ static uintptr_t image_load, layer_lookup, menu_hidden, menu_scale, new_native;
  * rather than in GLES2. */
 static uintptr_t target_slot, fahrenheit_slot, low_slot, high_slot, mode_slot, off_slot, eco_slot, dial_size, software;
 static uintptr_t clock_format_field;
+/* The places tenths.h changes in nlclient's code; 0 where not found. */
+static uintptr_t click_code, split_code, figure_code, text_code, weather_code, fit_code;
 static const struct {
     const char *name;
     uintptr_t *value;
@@ -212,7 +216,15 @@ static const struct {
     {"eco_slot", &eco_slot},
     {"clock_format_field", &clock_format_field},
     {"software", &software},
+    {"click_code", &click_code},
+    {"split_code", &split_code},
+    {"figure_code", &figure_code},
+    {"text_code", &text_code},
+    {"weather_code", &weather_code},
+    {"fit_code", &fit_code},
 };
+/* The names before click_code. */
+#define REQUIRED (sizeof(names) / sizeof(names[0]) - 6)
 
 /* --- GLES2 ------------------------------------------------------------------ */
 #define GL_FRONT                              0x0404
@@ -1072,6 +1084,59 @@ void glDrawArrays(unsigned mode, int first, int count) {
 }
 
 /* --- Hooked layer methods ------------------------------------------------- */
+/* --- Tenths --------------------------------------------------------------- */
+/* nestlocal's stock_temperature_rounding (thermostat/rounding.rs): "off" for
+ * tenths. Read at most once a second, on nlclient's UI thread. */
+#define ROUNDING "/media/data/nestlocal-temperature-rounding"
+static int tenths(void) {
+    static long long read_at;
+    static int off;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long long at = now.tv_sec * 1000000000LL + now.tv_nsec;
+    if (!read_at || at - read_at >= 1000000000LL) {
+        char kept[8] = "";
+        int fd = open(ROUNDING, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            if (read(fd, kept, sizeof kept - 1) < 0)
+                kept[0] = 0;
+            close(fd);
+        }
+        off = !strncmp(kept, "off", 3);
+        read_at = at;
+    }
+    return off;
+}
+/* Whether nlclient's own figures are being drawn. */
+static int drawing_figures;
+static int stock_figures(void *layer, void *ctx) {
+    drawing_figures = 1;
+    int result = original_figures(layer, ctx);
+    drawing_figures = 0;
+    return result;
+}
+static int moved(int before, int after) {
+    return step_moved(before, after, tenths());
+}
+/* Whether the weather's three places are changed. */
+static int weather_bound;
+static int fitted(int scale, int length) {
+    return fit_scale(scale, length, tenths());
+}
+static void split(int fahrenheit, int t, int *whole, int *part, int *below) {
+    if (weather_bound && (uintptr_t)__builtin_return_address(0) == base + text_code + sizeof stock_text) {
+        /* The text function's options: its fifth argument, 0x50 up its stack,
+         * where `below` is 0x14 up. */
+        int weather = below[(0x50 - 0x14) / 4] & TEXT_WEATHER, fine = weather && tenths();
+        split_degrees(fahrenheit, t, whole, part, below, 1, fine);
+        if (weather && !fine) {
+            *part = 0;
+            *below = *whole < 0;
+        }
+        return;
+    }
+    split_degrees(fahrenheit, t, whole, part, below, drawing_figures, drawing_figures && tenths());
+}
 /* Settings' carousel previews keep the target visible while its home layer
  * is faded. */
 static int preview(void *ctx, void *g) {
@@ -1081,7 +1146,7 @@ static int preview(void *ctx, void *g) {
         return 0;
     float *opacity = &FLOAT(preview_figures, FIGURES_OPACITY), saved = *opacity;
     *opacity = 1.0f;
-    int result = original_figures(preview_figures, ctx);
+    int result = stock_figures(preview_figures, ctx);
     *opacity = saved;
     return result;
 }
@@ -1415,7 +1480,7 @@ static int background(void *layer, void *ctx) {
 static int figures(void *layer, void *ctx) {
     preview_figures = layer;
     if (!selected())
-        return original_figures(layer, ctx);
+        return stock_figures(layer, ctx);
     return settings_view(PTR(layer, LAYER_GLOBALS)) ? preview(ctx, PTR(layer, LAYER_GLOBALS)) : 0;
 }
 
@@ -1662,7 +1727,72 @@ static void patch(uintptr_t slot, void *replacement, void **original) {
     *original = *p;
     *p = replacement;
 }
-/* Every binding, from BINDINGS; false (and nothing hooked) for any missing. */
+/* `count` words of nlclient's code at `address` replaced. */
+static int code_protection(uintptr_t address, unsigned count, int protection) {
+    uintptr_t from = (base + address) & ~(uintptr_t)(PAGE_SIZE - 1u), to = base + address + count * 4;
+    return !mprotect((void *)from, to - from, protection);
+}
+static void write_code(uintptr_t address, const uint32_t *words, unsigned count) {
+    char *code = (char *)(base + address);
+    memcpy(code, words, count * 4);
+    __builtin___clear_cache(code, code + count * 4);
+}
+/* The weather's temperature in tenths, all three places or none; the split
+ * changed already. */
+static void bind_weather(void) {
+    if (!text_code || !weather_code || !fit_code)
+        return;
+    uintptr_t digit_code = text_code + TEXT_DIGIT;
+    if (memcmp((void *)(base + text_code), stock_text, sizeof stock_text) ||
+        memcmp((void *)(base + digit_code), stock_digit, sizeof stock_digit) ||
+        memcmp((void *)(base + weather_code), stock_weather, sizeof stock_weather) ||
+        memcmp((void *)(base + fit_code), stock_fit, sizeof stock_fit)) {
+        fprintf(stderr, "theme: nlclient's weather code is not the bound one: no tenths\n");
+        return;
+    }
+    uint32_t weather = WEATHER_WORD, fit[3];
+    fit_words(fit, fit_code, split_code + 8);
+    const int open = PROT_READ | PROT_WRITE | PROT_EXEC, closed = PROT_READ | PROT_EXEC;
+    if (code_protection(digit_code, 3, open) && code_protection(weather_code, 1, open) &&
+        code_protection(fit_code, 3, open)) {
+        write_code(digit_code, digit_words, 3);
+        write_code(weather_code, &weather, 1);
+        write_code(fit_code, fit, 3);
+        weather_bound = 1;
+    } else
+        fprintf(stderr, "theme: nlclient's weather code cannot be written: no tenths\n");
+    code_protection(digit_code, 3, closed);
+    code_protection(weather_code, 1, closed);
+    code_protection(fit_code, 3, closed);
+}
+/* The dial in tenths, all three places or none. Before nlclient runs. */
+static void bind_tenths(void) {
+    if (!click_code || !split_code || !figure_code)
+        return;
+    if (memcmp((void *)(base + click_code), stock_click, sizeof stock_click) ||
+        memcmp((void *)(base + split_code), stock_split, sizeof stock_split) ||
+        memcmp((void *)(base + figure_code), stock_figure, sizeof stock_figure)) {
+        fprintf(stderr, "theme: nlclient's dial code is not the bound one: no tenths\n");
+        return;
+    }
+    uint32_t click[CLICK_WORDS], jump[SPLIT_WORDS], figure = FIGURE_WORD;
+    click_words(click, (uint32_t)(uintptr_t)moved);
+    split_words(jump, (uint32_t)(uintptr_t)split, (uint32_t)(uintptr_t)fitted);
+    const int open = PROT_READ | PROT_WRITE | PROT_EXEC, closed = PROT_READ | PROT_EXEC;
+    if (code_protection(click_code, CLICK_WORDS, open) && code_protection(split_code, SPLIT_WORDS, open) &&
+        code_protection(figure_code, 1, open)) {
+        write_code(click_code, click, CLICK_WORDS);
+        write_code(split_code, jump, SPLIT_WORDS);
+        write_code(figure_code, &figure, 1);
+        bind_weather();
+    } else
+        fprintf(stderr, "theme: nlclient's dial code cannot be written: no tenths\n");
+    code_protection(click_code, CLICK_WORDS, closed);
+    code_protection(split_code, SPLIT_WORDS, closed);
+    code_protection(figure_code, 1, closed);
+}
+/* Every binding, from BINDINGS; false (and nothing hooked) for any missing but
+ * the places of tenths.h, which bindings of an earlier setup do not have. */
 static int read_bindings(void) {
     FILE *file = fopen(BINDINGS, "r");
     if (!file)
@@ -1674,10 +1804,10 @@ static int read_bindings(void) {
         for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++)
             if (!strcmp(name, names[i].name) && !*names[i].value) {
                 *names[i].value = value;
-                found++;
+                found += i < REQUIRED;
             }
     fclose(file);
-    return found == sizeof(names) / sizeof(names[0]);
+    return found == REQUIRED;
 }
 /* nlclient's helpers inherit its environment: they load the other preloads
  * without this one, which only nlclient's GL resolves. */
@@ -1753,5 +1883,6 @@ __attribute__((constructor)) static void init(void) {
     patch(dial_slot, draw, (void **)&original_draw);
     patch(figures_slot, figures, (void **)&original_figures);
     patch(dial_event_slot, event, &unused);
+    bind_tenths();
     hooked = 1;
 }

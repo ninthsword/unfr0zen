@@ -495,6 +495,10 @@ fn build_bindings(stock: &[u8], sha: &str) -> Result<Vec<u8>> {
         ("clock_format_field", clock_format(&elf, &arm)?.unwrap_or(0)),
         ("software", u32::from(found.framebuffer.is_some())),
     ];
+    let tenths = super::tenths::find(&elf, &arm, dial).unwrap_or_default();
+    lines.extend([("click_code", tenths.click), ("split_code", tenths.split), ("figure_code", tenths.figure)]);
+    let weather = super::tenths::weather(&elf, tenths.split).unwrap_or_default();
+    lines.extend([("text_code", weather.text), ("weather_code", weather.call), ("fit_code", weather.fit)]);
     for name in NATIVES {
         let Some(&address) = found.native_api.get(*name) else {
             return device(format!("customizable themes: nlclient has no {name}"));
@@ -572,6 +576,12 @@ mod tests {
             "eco_slot",
             "clock_format_field",
             "software",
+            "click_code",
+            "split_code",
+            "figure_code",
+            "text_code",
+            "weather_code",
+            "fit_code",
         ]
         .iter()
         .copied()
@@ -636,7 +646,7 @@ mod tests {
             ] {
                 assert!(elf.text(elf.read(globals + values[name]).unwrap()), "{sample}: {name}");
             }
-            assert_eq!(text.lines().count(), 25 + NATIVES.len(), "{sample}");
+            assert_eq!(text.lines().count(), 31 + NATIVES.len(), "{sample}");
         }
         if std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_some() {
             assert!(checked > 0, "missing modern theme firmware");

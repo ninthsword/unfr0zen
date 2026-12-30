@@ -14,6 +14,7 @@ mod lock;
 pub mod menu;
 pub mod phoenix;
 pub mod remote;
+mod tenths;
 pub mod theme;
 pub mod weave;
 pub mod wpan_sleep;
