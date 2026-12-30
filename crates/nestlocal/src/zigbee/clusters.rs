@@ -2199,6 +2199,20 @@ mod tests {
     }
 
     #[test]
+    fn without_the_stock_rounding_setpoint_writes_are_to_the_tenth() {
+        let n = nest(
+            fields! {"temperature_scale" => "C"},
+            fields! {"target_temperature_type" => "heat", "target_temperature" => 21.0, "can_heat" => true},
+        );
+        assert_eq!(n.write(1, THERMOSTAT, 0x0012, Value::I16(2280)), status::SUCCESS);
+        assert_eq!(n.read(1, THERMOSTAT, 0x0012), Some(Value::I16(2300)));
+        n.bridge.apply("zigbee", "stock_temperature_rounding", "OFF").unwrap();
+        assert_eq!(n.write(1, THERMOSTAT, 0x0012, Value::I16(2280)), status::SUCCESS);
+        assert_eq!(n.read(1, THERMOSTAT, 0x0012), Some(Value::I16(2280)));
+        assert_eq!(n.bridge.store.get("shared.S").unwrap().value["target_temperature"], Json::from(22.8));
+    }
+
+    #[test]
     fn fahrenheit_setpoint_writes_round_to_whole_degrees_fahrenheit() {
         let n = nest(
             fields! {"temperature_scale" => "F"},

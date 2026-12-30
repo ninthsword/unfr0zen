@@ -101,6 +101,7 @@ impl Bridge {
         Arc::new_cyclic(|me| Bridge {
             me: me.clone(),
             serial: serial.into(),
+            rounding: store.rounding.clone(),
             store,
             outdoor,
             wwn_boiler,
@@ -118,7 +119,6 @@ impl Bridge {
             calibration: Arc::default(),
             power: Arc::new(crate::system::power::Watch::default()),
             remote: OnceLock::new(),
-            rounding: Arc::default(),
             mqtt: mqtt::State::new(prefix, discovery, serial, live),
             applying: Mutex::new(()),
             schedule_alarm: OnceLock::new(),
@@ -236,7 +236,8 @@ impl Bridge {
     /// regulating sensor's reading as the current temperature while one other
     /// than the backplate regulates: nlclient updates shared's only in steps
     /// of half a degree. Without the stock rounding, the room and backplate
-    /// temperatures are the buckets' own, to the hundredth. The backplate's
+    /// temperatures are the buckets' own, to the hundredth, and the targets in
+    /// °C to the tenth: the dial's own fall between them. The backplate's
     /// is its own reading, which the bucket has with the calibration on it.
     pub fn state(&self, dev: &Fields, sh: &Fields) -> Fields {
         let calibrated = self.calibration.uncorrected(number(dev.get("backplate_temperature"))).map(|reading| {
@@ -254,6 +255,11 @@ impl Bridge {
         if !rounded {
             for (key, bucket) in [("current_temperature", sh), ("backplate_temperature", dev)] {
                 s.insert(key.into(), shown(bucket.get(key)));
+            }
+            if sprint(dev.get("temperature_scale")) != "F" {
+                for (key, field) in TARGETS {
+                    s.insert(key.into(), tenth(sh.get(field)));
+                }
             }
         }
         // The boiler's controls, each only while it can be used.
@@ -585,6 +591,13 @@ pub(crate) fn on_screen(dev: &Fields, v: Option<&Value>) -> Option<f64> {
     Some(hundredths(shown))
 }
 
+/// The targets the entities show, and the shared bucket's fields they are.
+const TARGETS: [(&str, &str); 3] = [
+    ("target", "target_temperature"),
+    ("target_low", "target_temperature_low"),
+    ("target_high", "target_temperature_high"),
+];
+
 /// What the entities show, from the device and shared buckets.
 pub fn state(dev: &Fields, sh: &Fields) -> Fields {
     let now = chrono::Utc::now().timestamp() as f64;
@@ -598,11 +611,7 @@ pub fn state(dev: &Fields, sh: &Fields) -> Fields {
     };
     s.insert("mode".into(), mode.into());
     // The unit's own setpoints can sit between the steps its screen shows.
-    for (key, field) in [
-        ("target", "target_temperature"),
-        ("target_low", "target_temperature_low"),
-        ("target_high", "target_temperature_high"),
-    ] {
+    for (key, field) in TARGETS {
         s.insert(key.into(), on_screen(dev, sh.get(field)).map_or(Value::Null, num));
     }
     let current = sh.get("current_temperature");
@@ -1092,6 +1101,23 @@ pub mod tests {
         // 67.9 °F, 66.6 °F and 74.8 °F: 68 °F, 67 °F and 75 °F.
         assert_eq!(targets("F", dial), [num(20.0), num(19.44), num(23.89)]);
         assert_eq!(targets("C", json!({})), [Value::Null, Value::Null, Value::Null]);
+    }
+
+    #[test]
+    fn without_rounding_the_targets_are_to_the_tenth_in_celsius_alone() {
+        let b = test_bridge();
+        let sh = obj(json!({"target_temperature": 22.89453, "target_temperature_low": 19.24}));
+        let targets = |scale: &str| {
+            let s = b.state(&obj(json!({"temperature_scale": scale})), &sh);
+            [s["target"].clone(), s["target_low"].clone(), s["target_high"].clone()]
+        };
+        assert_eq!(targets("C"), [num(23.0), num(19.0), Value::Null]);
+        b.apply("mqtt", "stock_temperature_rounding", "OFF").unwrap();
+        assert_eq!(targets("C"), [num(22.9), num(19.2), Value::Null]);
+        // 73.2 °F and 66.6 °F: 73 °F and 67 °F still.
+        assert_eq!(targets("F"), [num(22.78), num(19.44), Value::Null]);
+        b.apply("mqtt", "stock_temperature_rounding", "ON").unwrap();
+        assert_eq!(targets("C"), [num(23.0), num(19.0), Value::Null]);
     }
 
     #[test]

@@ -169,10 +169,10 @@ impl Bridge {
                     ("high", "target_temperature_high"),
                 ] {
                     if let Some(value) = fields.get(input) {
-                        let t = crate::thermostat::commands::temperature(
+                        let t = crate::thermostat::commands::setpoint(
                             &value.to_string(),
                             (4.5, 35.0),
-                            self.fahrenheit(),
+                            self.setpoint_step(),
                         )?;
                         target.insert(output.into(), crate::cloud::json::num(t));
                     }
@@ -216,7 +216,7 @@ impl Bridge {
                         target.get("target_temperature_high").or_else(|| shared.get("target_temperature_high")),
                     )
                     .ok_or("no high target")?;
-                    if high - low < schedule::RANGE_GAP {
+                    if high - low < schedule::RANGE_GAP - 1e-9 {
                         return Err("hold range needs at least 1.5 °C between low and high".into());
                     }
                 } else if target.keys().any(|k| k != "target_temperature") {
@@ -335,7 +335,13 @@ impl Bridge {
                     }
                 }
                 if resume_current {
-                    resume(objects, &self.serial, now, crate::thermostat::setpoint_change::Source::Schedule)?;
+                    resume(
+                        objects,
+                        &self.serial,
+                        now,
+                        crate::thermostat::setpoint_change::Source::Schedule,
+                        self.rounding.rounded(),
+                    )?;
                 } else if catalog.control.values().all(|c| c.saved.is_none()) {
                     if let Some(learning) = catalog.learning.take() {
                         let device =
@@ -464,6 +470,7 @@ pub(crate) fn resume(
     serial: &str,
     now: i64,
     source: crate::thermostat::setpoint_change::Source,
+    rounded: bool,
 ) -> Result<(), String> {
     let shared = objects.get(&format!("shared.{serial}")).map(|o| o.value.clone()).unwrap_or_default();
     let object = objects.get_mut(&format!("schedule.{serial}")).ok_or("no schedule bucket yet")?;
@@ -499,7 +506,7 @@ pub(crate) fn resume(
         let before = shared.value.clone();
         shared.value.extend(due);
         shared.value.insert("target_change_pending".into(), true.into());
-        crate::thermostat::setpoint_change::record(&dev, &before, shared, source, now);
+        crate::thermostat::setpoint_change::record(&dev, &before, shared, source, now, rounded);
     }
     Ok(())
 }
@@ -802,7 +809,9 @@ mod tests {
         b.store.merge("schedule.S", &week("HEAT", 19.0), 0, 0, true);
         b.store.merge("shared.S", &fields! {"target_temperature" => 22}, 0, 0, true);
         b.store
-            .transaction(|objects| resume(objects, "S", NOW, crate::thermostat::setpoint_change::Source::External))
+            .transaction(|objects| {
+                resume(objects, "S", NOW, crate::thermostat::setpoint_change::Source::External, true)
+            })
             .unwrap();
         assert_eq!(b.store.get("shared.S").unwrap().value["target_temperature"], 22);
         b.store.merge("schedule.S", &week("HEAT", 21.0), 0, 0, true);
@@ -1098,6 +1107,31 @@ mod tests {
         assert_eq!(b.schedule_status().hold_until, None);
         assert_eq!(b.schedule_status().hold_minutes, 1440);
         assert_eq!(b.store.get("schedule.S").unwrap().value, week("HEAT", 19.0));
+    }
+
+    #[test]
+    fn without_the_stock_rounding_a_hold_takes_tenths_and_the_least_gap() {
+        let b = crate::thermostat::bridge::tests::test_bridge();
+        setup(&b);
+        b.apply("mqtt", "stock_temperature_rounding", "OFF").unwrap();
+        b.control_schedule("hold", r#"{"minutes":15,"temperature":21.7}"#, NOW).unwrap();
+        assert_eq!(b.store.get("shared.S").unwrap().value["target_temperature"], json!(21.7));
+        let b = crate::thermostat::bridge::tests::test_bridge();
+        setup(&b);
+        b.apply("mqtt", "stock_temperature_rounding", "OFF").unwrap();
+        b.store.merge(
+            "shared.S",
+            &fields! {"target_temperature_type" => "range", "target_temperature_low" => 18.0,
+            "target_temperature_high" => 25.0},
+            1,
+            0,
+            true,
+        );
+        let days = json!({"6":{"0":{"time":43200,"temp-min":18,"temp-max":25}}});
+        b.store.merge("schedule.S", &fields! {"schedule_mode" => "RANGE", "days" => days}, 1, 0, true);
+        // 17.4 - 15.9 falls a hair short of 1.5 in floating point.
+        b.control_schedule("hold", r#"{"minutes":15,"low":15.9,"high":17.4}"#, NOW).unwrap();
+        assert!(b.control_schedule("hold", r#"{"minutes":15,"low":16.0,"high":17.4}"#, NOW).is_err());
     }
 
     #[test]

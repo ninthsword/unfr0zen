@@ -102,6 +102,16 @@ fn discovery_follows_the_equipment() {
     assert_eq!(precision(&obj(json!({"temperature_scale": "C"}))), json!(0.5), "the stock rounding, half a °C");
     b.apply("mqtt", "stock_temperature_rounding", "OFF").unwrap();
     assert_eq!(precision(&dev), json!(0.1), "without it, Home Assistant's finest");
+    let step = |scale: &str| {
+        b.announce(&obj(json!({"temperature_scale": scale})), &sh);
+        let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
+        let climate: Value =
+            serde_json::from_str(&configs["homeassistant/climate/nestlocal_s/thermostat/config"]).unwrap();
+        climate["temp_step"].clone()
+    };
+    assert_eq!((step("C"), step("F")), (json!(0.1), json!(1)), "without it, tenths in °C alone");
+    b.apply("mqtt", "stock_temperature_rounding", "ON").unwrap();
+    assert_eq!(step("C"), json!(0.5), "the stock rounding, half a °C");
 }
 
 #[test]
