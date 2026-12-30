@@ -107,6 +107,12 @@ device's display resolution. Missing or ambiguous bindings fail at setup. The pr
 hooks nothing without a complete `/etc/unfr0zen/theme.bindings` (`name value`
 lines) or when a vtable slot does not hold the stock method it names.
 
+The preload also changes three places in nlclient's code (`tenths.h`), so that
+with `stock_temperature_rounding` off the stock dial shows its setpoint and
+clicks to 0.1 °C, and three more so that the weather's temperature now has its
+tenth. Their bindings (`click_code`, `split_code`, `figure_code`; `text_code`,
+`weather_code`, `fit_code`) are 0 on a build whose code differs, which keeps its half and whole degrees.
+
 ## Building
 
 `platform/common/radio/thread/nestlocal.sh` runs `build.sh build/theme` in the build
