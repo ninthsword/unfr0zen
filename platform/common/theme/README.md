@@ -109,9 +109,12 @@ lines) or when a vtable slot does not hold the stock method it names.
 
 The preload also changes three places in nlclient's code (`tenths.h`), so that
 with `stock_temperature_rounding` off the stock dial shows its setpoint and
-clicks to 0.1 °C, and three more so that the weather's temperature now has its
-tenth. Their bindings (`click_code`, `split_code`, `figure_code`; `text_code`,
-`weather_code`, `fit_code`) are 0 on a build whose code differs, which keeps its half and whole degrees.
+clicks to 0.1 °C, and more so that the weather's temperature now is shown as
+the dial's is, its tenth small beside it. In Celsius the weather's temperatures
+then have no degree sign, as the dial has none. Their bindings (`click_code`,
+`split_code`, `figure_code`; `text_code`, `weather_code`, `fit_code`) are 0 on a
+build whose code differs there; one that differs in the weather's other places
+is refused as the preload loads. Either keeps its half and whole degrees.
 
 ## Building
 

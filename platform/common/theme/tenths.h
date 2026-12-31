@@ -12,9 +12,13 @@
  * The weather Farsight shows has its temperature now in tenths likewise, by
  * three places more. The function writing a temperature as text takes the
  * digit after its decimal mark from the split (TEXT); the weather's call of it
- * asks for one, and says it is the weather's (WEATHER); and fitted() shrinks
- * the longer text to stay on the round screen (FIT). The forecast's
- * temperatures stay whole. */
+ * asks for one, and says it is the weather's (WEATHER); and fitted() keeps the
+ * longer text at its full size where it fits the round screen (FIT). Two calls
+ * in the same function draw it as the dial has it, the digit small, without
+ * the mark and the degree sign:
+ * weather_measured() gives the text's width so (MEASURE) and weather_drawn()
+ * draws its parts (DRAW). The forecast's temperatures stay whole, written by
+ * forecast() without the degree sign too (FORECAST). */
 #include <stdint.h>
 
 /* nlclient's words at each place, checked before any is changed. */
@@ -27,10 +31,34 @@ static const uint32_t stock_text[] = {0xe3a02000, 0xe28d200c, 0xeb08bd64}; /* it
 static const uint32_t stock_digit[] = {0xe3530000, 0x13a01035, 0x03a01030};
 static const uint32_t stock_weather[] = {0xe3a03004, 0xe1a01000, 0xe58d3000, 0xe1a00009, 0xe59620c0};
 static const uint32_t stock_fit[] = {0xe1a00007, 0xe30c1ccc, 0xebfcd143, 0xe1a07000, 0xe30c1ccc};
+static const uint32_t stock_measure[] = {0xe1a00004, 0xe59d3014, 0xeb0a6ba9}; /* its call to measure a text */
+static const uint32_t stock_draw[] = {0xeb0a53a0 /* its call to move what is drawn */,
+                                      0xe59d3024,
+                                      0xe3a02000,
+                                      0xe1a00004,
+                                      0xe58d3004,
+                                      0xe59d3014,
+                                      0xe5941000,
+                                      0xe58d200c,
+                                      0xe58d3000,
+                                      0xe1a03008,
+                                      0xe58d2008,
+                                      0xe5915024,
+                                      0xe1a01002,
+                                      0xe12fff35 /* the drawing, by the canvas's own method */};
+static const uint32_t stock_forecast[] = {0xe3a03004, 0xe58d3000, 0xe0853008, 0xe596008c,
+                                          0xebfe02d9 /* its call to write a temperature */};
+/* The three from the weather's call, and their calls in them. */
+#define WEATHER_MEASURE  0x94
+#define WEATHER_DRAW     0x1fc
+#define WEATHER_FORECAST (-0x18dc)
+#define MEASURE_CALL     2
+#define DRAW_CALL        13
+#define FORECAST_CALL    4
 /* The digit's words, past the split's call. */
 #define TEXT_DIGIT  0xe8
 #define CLICK_WORDS (sizeof(stock_click) / sizeof(uint32_t))
-#define SPLIT_WORDS 4
+#define SPLIT_WORDS 10
 
 /* The setpoint before the turn is in r7, after it in r5; the answer goes in
  * r7. nlclient calls a method next, so the call may take the other registers. */
@@ -43,13 +71,20 @@ static inline void click_words(uint32_t *words, uint32_t moved) {
     words[5] = 0xea000000; /* b past the address */
     words[6] = moved;
 }
-/* What is left of the split's own code is never run: fitted()'s jump, which a
- * bl reaches, is there. */
-static inline void split_words(uint32_t *words, uint32_t split, uint32_t fitted) {
-    words[0] = 0xe51ff004; /* ldr pc, [pc, #-4] */
-    words[1] = split;
-    words[2] = 0xe51ff004;
-    words[3] = fitted;
+/* What is left of the split's own code is never run: the jumps of the
+ * weather's calls, which a bl reaches, are there, 8 bytes each. */
+static inline void split_words(uint32_t *words, const uint32_t *targets) {
+    for (unsigned i = 0; i < SPLIT_WORDS / 2; i++) {
+        words[2 * i] = 0xe51ff004; /* ldr pc, [pc, #-4] */
+        words[2 * i + 1] = targets[i];
+    }
+}
+/* bl `to`, at `at`; and where the bl `word` at `at` goes. */
+static inline uint32_t call_word(uint32_t at, uint32_t to) {
+    return 0xeb000000 | (((to - (at + 8)) >> 2) & 0xffffff);
+}
+static inline uint32_t called(uint32_t at, uint32_t word) {
+    return at + 8 + (uint32_t)((int32_t)(word << 8) >> 6);
 }
 /* In place of picking "5" or "0": the part's digit. */
 static const uint32_t digit_words[] = {0xe2831030 /* add r1, r3, #0x30 */, 0xe1a00000, 0xe1a00000 /* nop */};
@@ -61,7 +96,7 @@ static const uint32_t digit_words[] = {0xe2831030 /* add r1, r3, #0x30 */, 0xe1a
 static inline void fit_words(uint32_t *words, uint32_t at, uint32_t jump) {
     words[0] = 0xe1a01000;                                          /* mov r1, r0 */
     words[1] = 0xe1a00007;                                          /* mov r0, r7 */
-    words[2] = 0xeb000000 | (((jump - (at + 16)) >> 2) & 0xffffff); /* bl jump */
+    words[2] = call_word(at + 8, jump);
 }
 #define FIGURE_WORD 0xe2893030 /* add r3, sb, #0x30: the part's digit, sb the part */
 
@@ -93,9 +128,17 @@ static inline void split_degrees(int fahrenheit, int t, int *whole, int *part, i
     if (figures && parts == 2)
         *part *= 5;
 }
-/* The scale of a weather temperature of four characters or more: nlclient's
- * 0.8, less for the lengths a tenth makes. */
-static inline int fit_scale(int scale, int length, int tenths) {
-    int by = !tenths || length <= 4 ? 0xcccc : length == 5 ? 0xb333 : 0x9999;
-    return (int)(((long long)scale * by + 0x8000) >> 16);
+/* How many characters a weather text has before its decimal mark or its degree
+ * sign: its sign and digits. */
+static inline int whole_length(const uint32_t *text, int length) {
+    int i = 0;
+    while (i < length && (text[i] == '-' || (text[i] >= '0' && text[i] <= '9')))
+        i++;
+    return i;
+}
+/* The scale of a weather temperature nlclient has four characters or more in:
+ * its own 0.8, but as large as the shorter ones where the dial's way of it is
+ * no wider than they are. */
+static inline int fit_scale(int scale, int dial, int wide) {
+    return dial && !wide ? scale : (int)(((long long)scale * 0xcccc + 0x8000) >> 16);
 }

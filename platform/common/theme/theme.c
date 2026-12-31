@@ -1118,10 +1118,94 @@ static int stock_figures(void *layer, void *ctx) {
 static int moved(int before, int after) {
     return step_moved(before, after, tenths());
 }
-/* Whether the weather's three places are changed. */
-static int weather_bound;
+/* Whether the weather's places are changed; and of the temperature it last
+ * wrote, whether it is shown as the dial's and too wide for its full size. */
+static int weather_bound, weather_dial, weather_wide;
 static int fitted(int scale, int length) {
-    return fit_scale(scale, length, tenths());
+    (void)length;
+    return fit_scale(scale, weather_dial, weather_wide);
+}
+/* The weather's temperature as the dial has its own: no degree sign, the tenth
+ * half as large, its top level with the others', in the dial's face for it.
+ * nlclient measures the text and then draws it, in one function: what it
+ * measured is kept for the drawing. Lengths are 16.16 pixels, down positive. */
+typedef void (*measure_fn)(void *, const uint32_t *, int, int, int *, int, int);
+typedef void (*translate_fn)(void *, const int *);
+typedef void (*draw_string_fn)(void *, int, int, void *, int, int, int, int);
+typedef void (*draw_text_fn)(void *, int, int, const uint32_t *, int, int, int, int, int);
+/* A canvas's words: its faces, the one in use and its transform; the face of
+ * the dial's small figure; and its methods drawing a string and characters. */
+enum { CANVAS_FACES = 1, CANVAS_FACE = 2, CANVAS_TRANSFORM = 5, SMALL_FACE = 0x3c / 4 };
+enum { DRAW_STRING = 0x24 / 4, DRAW_TEXT = 0x30 / 4 };
+/* What a measure gives: the ink's height and its top above the baseline (then
+ * its bottom), and the advance. */
+enum { INK_HEIGHT = 0, INK_TOP = 1, ADVANCE = 3 };
+static uintptr_t measure_text, translate;
+static struct {
+    uint32_t whole[4], tenth; /* its characters; 0 for no tenth */
+    int length;               /* of `whole`, 0 when nothing is to be drawn so */
+    int to_tenth[2];
+} weather_text;
+static int whole_pixels(int length) {
+    return (length + 0x8000) & ~0xffff;
+}
+static void *small_face(void **canvas) {
+    void *previous = canvas[CANVAS_FACE], *face = ((void **)canvas[CANVAS_FACES])[SMALL_FACE];
+    if (face)
+        canvas[CANVAS_FACE] = face;
+    return previous;
+}
+static void weather_measured(void **canvas, const uint32_t *text, int length, int size, int *box, int ink, int gap) {
+    measure_fn measure = NATIVE(measure_fn, measure_text);
+    int whole = weather_dial ? whole_length(text, length) : 0;
+    weather_text.length = 0;
+    if (!whole || whole > (int)(sizeof weather_text.whole / sizeof *text)) {
+        measure(canvas, text, length, size, box, ink, gap);
+        return;
+    }
+    static const uint32_t zero = '0';
+    measure(canvas, text, whole, size, box, ink, gap);
+    weather_text.tenth = whole + 1 < length && whole_length(text + whole + 1, 1) ? text[whole + 1] : 0;
+    if (weather_text.tenth) {
+        int large[4], small[4], tenth[4];
+        measure(canvas, &zero, 1, size, large, 1, gap);
+        void *face = small_face(canvas);
+        measure(canvas, &zero, 1, size / 2, small, 1, gap);
+        measure(canvas, &weather_text.tenth, 1, size / 2, tenth, 1, gap);
+        canvas[CANVAS_FACE] = face;
+        weather_text.to_tenth[0] = whole_pixels(box[ADVANCE]);
+        weather_text.to_tenth[1] = -whole_pixels(large[INK_TOP] - small[INK_HEIGHT]);
+        box[ADVANCE] = weather_text.to_tenth[0] + tenth[ADVANCE];
+    }
+    memcpy(weather_text.whole, text, (size_t)whole * sizeof *text);
+    weather_text.length = whole;
+}
+static void weather_drawn(void **canvas, int x, int y, void *string, int size, int smooth, int a, int b) {
+    void **methods = canvas[0];
+    if (!weather_text.length) {
+        ((draw_string_fn)methods[DRAW_STRING])(canvas, x, y, string, size, smooth, a, b);
+        return;
+    }
+    draw_text_fn draw = (draw_text_fn)methods[DRAW_TEXT];
+    draw(canvas, x, y, weather_text.whole, weather_text.length, size, smooth, a, b);
+    weather_text.length = 0;
+    if (!weather_text.tenth)
+        return;
+    NATIVE(translate_fn, translate)(canvas[CANVAS_TRANSFORM], weather_text.to_tenth);
+    void *face = small_face(canvas);
+    draw(canvas, x, y, &weather_text.tenth, 1, size / 2, smooth, a, b);
+    canvas[CANVAS_FACE] = face;
+}
+/* A forecast's temperature without its degree sign, as the dial's. nlclient
+ * centres it by all but its last character, the sign: a space in its place. */
+typedef void (*write_fn)(void *, int, int, void *, int);
+static uintptr_t write_temperature;
+static void (*append)(void *, char);
+static void forecast(void *client, int fahrenheit, int t, void *text, int options) {
+    int dial = !fahrenheit && tenths();
+    NATIVE(write_fn, write_temperature)(client, fahrenheit, t, text, dial ? 0 : options);
+    if (dial)
+        append(text, ' ');
 }
 static void split(int fahrenheit, int t, int *whole, int *part, int *below) {
     if (weather_bound && (uintptr_t)__builtin_return_address(0) == base + text_code + sizeof stock_text) {
@@ -1132,6 +1216,10 @@ static void split(int fahrenheit, int t, int *whole, int *part, int *below) {
         if (weather && !fine) {
             *part = 0;
             *below = *whole < 0;
+        }
+        if (weather) {
+            weather_dial = fine && !fahrenheit;
+            weather_wide = *whole <= -10;
         }
         return;
     }
@@ -1737,33 +1825,56 @@ static void write_code(uintptr_t address, const uint32_t *words, unsigned count)
     memcpy(code, words, count * 4);
     __builtin___clear_cache(code, code + count * 4);
 }
-/* The weather's temperature in tenths, all three places or none; the split
+/* The weather's temperature in tenths, all its places or none; the split
  * changed already. */
 static void bind_weather(void) {
     if (!text_code || !weather_code || !fit_code)
         return;
     uintptr_t digit_code = text_code + TEXT_DIGIT;
+    uintptr_t measure_code = weather_code + WEATHER_MEASURE, draw_code = weather_code + WEATHER_DRAW;
+    uintptr_t forecast_code = weather_code + WEATHER_FORECAST;
     if (memcmp((void *)(base + text_code), stock_text, sizeof stock_text) ||
         memcmp((void *)(base + digit_code), stock_digit, sizeof stock_digit) ||
         memcmp((void *)(base + weather_code), stock_weather, sizeof stock_weather) ||
-        memcmp((void *)(base + fit_code), stock_fit, sizeof stock_fit)) {
+        memcmp((void *)(base + fit_code), stock_fit, sizeof stock_fit) ||
+        memcmp((void *)(base + measure_code), stock_measure, sizeof stock_measure) ||
+        memcmp((void *)(base + draw_code), stock_draw, sizeof stock_draw) ||
+        memcmp((void *)(base + forecast_code), stock_forecast, sizeof stock_forecast)) {
         fprintf(stderr, "theme: nlclient's weather code is not the bound one: no tenths\n");
         return;
     }
     uint32_t weather = WEATHER_WORD, fit[3];
     fit_words(fit, fit_code, split_code + 8);
+    translate = called(draw_code, stock_draw[0]);
+    measure_code += MEASURE_CALL * 4;
+    draw_code += DRAW_CALL * 4;
+    forecast_code += FORECAST_CALL * 4;
+    write_temperature = called(forecast_code, stock_forecast[FORECAST_CALL]);
+    append = (void (*)(void *, char))dlsym(RTLD_DEFAULT, "_ZN8nlString6AppendEc");
+    if (!append)
+        return;
+    measure_text = called(measure_code, stock_measure[MEASURE_CALL]);
+    const uint32_t measured = call_word(measure_code, split_code + 16), drawn = call_word(draw_code, split_code + 24);
+    const uint32_t written = call_word(forecast_code, split_code + 32);
     const int open = PROT_READ | PROT_WRITE | PROT_EXEC, closed = PROT_READ | PROT_EXEC;
     if (code_protection(digit_code, 3, open) && code_protection(weather_code, 1, open) &&
-        code_protection(fit_code, 3, open)) {
+        code_protection(fit_code, 3, open) && code_protection(measure_code, 1, open) &&
+        code_protection(draw_code, 1, open) && code_protection(forecast_code, 1, open)) {
         write_code(digit_code, digit_words, 3);
         write_code(weather_code, &weather, 1);
         write_code(fit_code, fit, 3);
+        write_code(measure_code, &measured, 1);
+        write_code(draw_code, &drawn, 1);
+        write_code(forecast_code, &written, 1);
         weather_bound = 1;
     } else
         fprintf(stderr, "theme: nlclient's weather code cannot be written: no tenths\n");
     code_protection(digit_code, 3, closed);
     code_protection(weather_code, 1, closed);
     code_protection(fit_code, 3, closed);
+    code_protection(measure_code, 1, closed);
+    code_protection(draw_code, 1, closed);
+    code_protection(forecast_code, 1, closed);
 }
 /* The dial in tenths, all three places or none. Before nlclient runs. */
 static void bind_tenths(void) {
@@ -1777,7 +1888,10 @@ static void bind_tenths(void) {
     }
     uint32_t click[CLICK_WORDS], jump[SPLIT_WORDS], figure = FIGURE_WORD;
     click_words(click, (uint32_t)(uintptr_t)moved);
-    split_words(jump, (uint32_t)(uintptr_t)split, (uint32_t)(uintptr_t)fitted);
+    const uint32_t targets[] = {(uint32_t)(uintptr_t)split, (uint32_t)(uintptr_t)fitted,
+                                (uint32_t)(uintptr_t)weather_measured, (uint32_t)(uintptr_t)weather_drawn,
+                                (uint32_t)(uintptr_t)forecast};
+    split_words(jump, targets);
     const int open = PROT_READ | PROT_WRITE | PROT_EXEC, closed = PROT_READ | PROT_EXEC;
     if (code_protection(click_code, CLICK_WORDS, open) && code_protection(split_code, SPLIT_WORDS, open) &&
         code_protection(figure_code, 1, open)) {
