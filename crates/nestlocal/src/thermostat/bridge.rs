@@ -256,7 +256,7 @@ impl Bridge {
             for (key, bucket) in [("current_temperature", sh), ("backplate_temperature", dev)] {
                 s.insert(key.into(), shown(bucket.get(key)));
             }
-            if sprint(dev.get("temperature_scale")) != "F" {
+            if sprint(dev.get("temperature_scale")) != "F" && !self.sets_halves(sh) {
                 for (key, field) in TARGETS {
                     s.insert(key.into(), tenth(sh.get(field)));
                 }

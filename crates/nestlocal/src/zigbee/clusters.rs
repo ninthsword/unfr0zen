@@ -1076,7 +1076,11 @@ impl Nest {
                     crate::thermostat::commands::HEAT_PUMP_BALANCE.iter().position(|l| *l == level).unwrap_or(0);
                 ("Heat Pump Balance", NO_UNITS, 0.0, 3.0, index as f64)
             }
-            _ => ("Target humidity", PERCENT, 10.0, 60.0, number(dev.get("target_humidity")).unwrap_or(35.0)),
+            _ => {
+                let taken = self.bridge.target_humidity();
+                let target = number(dev.get("target_humidity")).unwrap_or(35.0);
+                ("Target humidity", PERCENT, *taken.start() as f32, *taken.end() as f32, target)
+            }
         };
         Some(match attribute {
             0x001C => Value::Str(description.into()),

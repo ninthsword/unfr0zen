@@ -39,6 +39,7 @@
 #include <unistd.h>
 
 #include "tenths.h"
+#include "humidity.h"
 
 #define BINDINGS          "/etc/unfr0zen/theme.bindings"
 /* On the scratch volume, with the themes (unfr0zen-core's common::scratch);
@@ -1107,6 +1108,44 @@ static int tenths(void) {
     }
     return off;
 }
+/* What nestlocal's remote thermostat (thermostat/remote.rs) keeps for the
+ * screen: 1 where the cooling followed takes half degrees, and the
+ * room's humidity, in hundredths of a %. The first number of `path`, or -1,
+ * read at most once a second. */
+#define REMOTE          "/var/run/unfr0zen/remote"
+#define REMOTE_HALVES   "/var/run/unfr0zen/remote.halves"
+#define REMOTE_HUMIDITY "/var/run/unfr0zen/remote.humidity"
+struct kept_number {
+    const char *path;
+    long long read_at;
+    int value;
+};
+static int kept_number(struct kept_number *kept) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long long at = now.tv_sec * 1000000000LL + now.tv_nsec;
+    if (!kept->read_at || at - kept->read_at >= 1000000000LL) {
+        char text[12] = "";
+        int fd = open(kept->path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            if (read(fd, text, sizeof text - 1) < 0)
+                text[0] = 0;
+            close(fd);
+        }
+        kept->value = text[0] >= '0' && text[0] <= '9' ? atoi(text) : -1;
+        kept->read_at = at;
+    }
+    return kept->value;
+}
+/* Whether the dial goes by tenths now: not while it sets a cooling that takes
+ * halves. */
+#define MODE_COOL 1 /* of native_mode */
+static unsigned native_mode(void *g);
+static int dial_tenths(void) {
+    static struct kept_number halves = {.path = REMOTE_HALVES};
+    void *g = atomic_load(&globals);
+    return tenths() && !(kept_number(&halves) == 1 && g && native_mode(g) == MODE_COOL);
+}
 /* Whether nlclient's own figures are being drawn. */
 static int drawing_figures;
 static int stock_figures(void *layer, void *ctx) {
@@ -1116,7 +1155,7 @@ static int stock_figures(void *layer, void *ctx) {
     return result;
 }
 static int moved(int before, int after) {
-    return step_moved(before, after, tenths());
+    return step_moved(before, after, dial_tenths());
 }
 /* Whether the weather's places are changed; and of the temperature it last
  * wrote, whether it is shown as the dial's and too wide for its full size. */
@@ -1223,7 +1262,7 @@ static void split(int fahrenheit, int t, int *whole, int *part, int *below) {
         }
         return;
     }
-    split_degrees(fahrenheit, t, whole, part, below, drawing_figures, drawing_figures && tenths());
+    split_degrees(fahrenheit, t, whole, part, below, drawing_figures, drawing_figures && dial_tenths());
 }
 /* Settings' carousel previews keep the target visible while its home layer
  * is faded. */
@@ -1905,6 +1944,55 @@ static void bind_tenths(void) {
     code_protection(split_code, SPLIT_WORDS, closed);
     code_protection(figure_code, 1, closed);
 }
+/* The room's humidity for all of nlclient, 16.16 %: the followed one's, else
+ * the base's own by the method its code would call. */
+static int room_humidity(void *globals) {
+    static struct kept_number humidity = {.path = REMOTE_HUMIDITY};
+    int hundredths = kept_number(&humidity);
+    if (hundredths >= 0 && hundredths <= 10000)
+        return (int)((long long)hundredths * 0x10000 / 100);
+    void *source = *(void **)((char *)globals + 0xd0);
+    return (*(int (***)(void *))source)[0x4c / 4](source);
+}
+static int humidity_down(int *screen) {
+    return humidity_step(screen, -1);
+}
+static int humidity_up(int *screen) {
+    return humidity_step(screen, 1);
+}
+/* A remote's humidity (humidity.h), all its places or none. Its nestlocal
+ * writes REMOTE before nlclient starts; any other unit keeps its own. */
+static void bind_humidity(void) {
+    if (!current_humidity || access(REMOTE, F_OK))
+        return;
+    uintptr_t room = current_humidity, down = room + STEP_DOWN, up = room + STEP_UP, most = room + MOST;
+    if (memcmp((void *)(base + room), stock_room, sizeof stock_room))
+        return;
+    if (memcmp((void *)(base + down), stock_step_down, sizeof stock_step_down) ||
+        memcmp((void *)(base + up), stock_step_up, sizeof stock_step_up) ||
+        memcmp((void *)(base + most), stock_most, sizeof stock_most)) {
+        fprintf(stderr, "theme: nlclient's humidity code is not the known one: its own humidity\n");
+        return;
+    }
+    const uint32_t jump[] = {0xe51ff004 /* ldr pc, [pc, #-4] */, (uint32_t)(uintptr_t)room_humidity};
+    const uint32_t limit = MOST_WORD;
+    uint32_t down_words[STEP_WORDS], up_words[STEP_WORDS];
+    step_words(down_words, down, (uint32_t)(uintptr_t)humidity_down, room + STEP_DONE);
+    step_words(up_words, up, (uint32_t)(uintptr_t)humidity_up, room + STEP_DONE);
+    const int open = PROT_READ | PROT_WRITE | PROT_EXEC, closed = PROT_READ | PROT_EXEC;
+    if (code_protection(room, 2, open) && code_protection(down, STEP_WORDS, open) &&
+        code_protection(up, STEP_WORDS, open) && code_protection(most, 1, open)) {
+        write_code(room, jump, 2);
+        write_code(down, down_words, STEP_WORDS);
+        write_code(up, up_words, STEP_WORDS);
+        write_code(most, &limit, 1);
+    } else
+        fprintf(stderr, "theme: nlclient's humidity code cannot be written: its own humidity\n");
+    code_protection(room, 2, closed);
+    code_protection(down, STEP_WORDS, closed);
+    code_protection(up, STEP_WORDS, closed);
+    code_protection(most, 1, closed);
+}
 /* Every binding, from BINDINGS; false (and nothing hooked) for any missing but
  * the places of tenths.h, which bindings of an earlier setup do not have. */
 static int read_bindings(void) {
@@ -1998,5 +2086,6 @@ __attribute__((constructor)) static void init(void) {
     patch(figures_slot, figures, (void **)&original_figures);
     patch(dial_event_slot, event, &unused);
     bind_tenths();
+    bind_humidity();
     hooked = 1;
 }

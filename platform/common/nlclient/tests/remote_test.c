@@ -46,13 +46,19 @@ static void status(const char *text) {
     assert(file && fputs(text, file) >= 0 && fclose(file) == 0);
 }
 
-/* Only the base's fan, first stage of cooling and of heating are as named. */
-static void shows(int heat, int cool, int fan) {
+/* Only the base's fan, first stage of cooling and of heating, humidifier and
+ * dehumidifier are as named. */
+static void shows_all(int heat, int cool, int fan, int humidify, int dehumidify) {
     for (u32 which = 0; which < 19; which++)
-        assert(!heat_link.states[which] && base.states[which] == (which == SWITCH_HEAT   ? heat
-                                                                  : which == SWITCH_COOL ? cool
-                                                                  : which == SWITCH_FAN  ? fan
-                                                                                         : 0));
+        assert(!heat_link.states[which] && base.states[which] == (which == SWITCH_HEAT         ? heat
+                                                                  : which == SWITCH_COOL       ? cool
+                                                                  : which == SWITCH_FAN        ? fan
+                                                                  : which == SWITCH_HUMIDIFY   ? humidify
+                                                                  : which == SWITCH_DEHUMIDIFY ? dehumidify
+                                                                                               : 0));
+}
+static void shows(int heat, int cool, int fan) {
+    shows_all(heat, cool, fan, 0, 0);
 }
 
 int main(void) {
@@ -75,6 +81,13 @@ int main(void) {
     status("0 0 0\n");
     ask(1);
     shows(0, 0, 0);
+
+    status("1 0 1 1 0\n");
+    ask(0);
+    shows_all(1, 0, 1, 1, 0);
+    status("0 0 0 0 1\n");
+    ask(1);
+    shows_all(0, 0, 0, 0, 1);
 
     assert(unlink(REMOTE_STATUS) == 0 && chdir("/") == 0 && rmdir(directory) == 0);
     puts("remote thermostat: ok");

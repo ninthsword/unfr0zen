@@ -117,7 +117,7 @@ impl Bridge {
         // unconverted. Its precision, also in its own unit, is that step with
         // the stock rounding, else its finest, 0.1.
         let fahrenheit = sprint(dev.get("temperature_scale")) == "F";
-        let step = Step::of(fahrenheit, self.rounding.rounded()).degrees();
+        let step = Step::of(fahrenheit, self.rounding.rounded() || self.sets_halves(sh)).degrees();
         let precision = if self.rounding.rounded() { step } else { 0.1 };
         let mut climate = fields! {
             "state_topic" => Value::Null,
@@ -552,7 +552,17 @@ impl Bridge {
             );
         }
         if truthy(dev.get("has_humidifier")) || truthy(dev.get("has_dehumidifier")) {
-            number_entity(&mut add, "target_humidity", "Target humidity", 10.0, 60.0, 5.0, "%", "");
+            let humidity = self.target_humidity();
+            number_entity(
+                &mut add,
+                "target_humidity",
+                "Target humidity",
+                *humidity.start(),
+                *humidity.end(),
+                5.0,
+                "%",
+                "",
+            );
             sw(&mut add, "target_humidity_enabled", "Humidity control", "mdi:water-percent");
         }
         if truthy(dev.get("has_air_filter")) {

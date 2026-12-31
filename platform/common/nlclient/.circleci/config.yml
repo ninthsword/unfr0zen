@@ -36,6 +36,8 @@ jobs:
             /tmp/remote-test
             clang -std=c11 -Wall -Wextra -Werror platform/common/theme/tests/tenths_test.c -o /tmp/tenths-test
             /tmp/tenths-test
+            clang -std=c11 -Wall -Wextra -Werror platform/common/theme/tests/humidity_test.c -o /tmp/humidity-test
+            /tmp/humidity-test
 
   # The private corpus follows reference-images/main independently of this
   # repository, so this check runs even when its build inputs are cached.

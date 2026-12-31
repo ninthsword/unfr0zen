@@ -701,8 +701,13 @@ impl Bridge {
         }
         shown.insert("external_power".into(), self.power.external().map_or(Value::Null, Value::from));
         if let Some(remote) = self.remote.get() {
-            use crate::thermostat::remote::{COMMAND, STATUSES};
+            use crate::thermostat::remote::{COMMAND, DEVICES, STATUSES};
             shown.insert(COMMAND.into(), STATUSES[remote.status()].0.into());
+            shown.insert(DEVICES.into(), serde_json::to_value(remote.devices()).unwrap_or_default());
+            // What nlclient has found on the simulated * terminal.
+            let found = [("has_humidifier", "humidifier"), ("has_dehumidifier", "dehumidifier")];
+            let found = found.into_iter().find(|(has, _)| truthy(dev.get(*has)));
+            shown.insert("humidity_control".into(), found.map_or(Value::Null, |(_, kind)| kind.into()));
         }
         if self.sensor.get().is_some() {
             shown.insert("external_temperature".into(), self.external_temperature().map_or(Value::Null, Value::from));

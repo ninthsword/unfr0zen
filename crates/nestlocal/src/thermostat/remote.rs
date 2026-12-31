@@ -17,10 +17,16 @@
 //! What the other thermostat has and does comes as one value, over any
 //! protocol (STATUSES). nlclient's patched screen code
 //! (platform/common/nlclient/src/remote.h) shows it, from SWITCHES.
+//!
+//! What else Home Assistant has it stand in for comes beside that, as JSON
+//! over MQTT alone (`Devices`): a fan, a humidifier or dehumidifier on the
+//! simulated * terminal, the room's humidity, and the step of the cooling.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::cloud::json::{truthy, Fields};
 use crate::cloud::store::Store;
@@ -36,8 +42,19 @@ pub const COMMAND: &str = "remote_status";
 pub const FIELD: &str = "unfr0zen_remote_equipment";
 const STOCK_CONFIG: &str = "/etc/nestlabs/client.config";
 const CONFIG: &str = "/var/run/unfr0zen/client.config";
-/// "heat cool fan", 0 or 1 each: what nlclient shows running.
+/// The other devices' command, its MQTT topic and its key in the state.
+pub const DEVICES: &str = "remote_devices";
+/// The device bucket's field keeping what is on the * terminal, "" for nothing.
+pub const STAR_FIELD: &str = "unfr0zen_remote_star";
+/// The target humidity on a remote, %: what its Humidity screen offers
+/// (platform/common/theme/humidity.h).
+pub const HUMIDITY: std::ops::RangeInclusive<f64> = 30.0..=70.0;
+/// "heat cool fan humidify dehumidify", 0 or 1 each: what nlclient shows running.
 const SWITCHES: &str = "remote";
+/// 1 while the followed cooling takes half degrees, and the room's humidity in
+/// hundredths of a %, or nothing (platform/common/theme/theme.c).
+const HALVES: &str = "remote.halves";
+const ROOM_HUMIDITY: &str = "remote.humidity";
 /// How long a status counts: Home Assistant sends it again every 5 minutes.
 const EXPIRY: Duration = Duration::from_secs(15 * 60);
 const POLL: Duration = Duration::from_secs(5);
@@ -61,6 +78,81 @@ pub enum Action {
     Fan,
     Heating,
     Cooling,
+}
+
+/// What the * terminal has: nlclient's star_type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Star {
+    Humidifier,
+    Dehumidifier,
+}
+
+impl Star {
+    fn name(self) -> &'static str {
+        match self {
+            Star::Humidifier => "humidifier",
+            Star::Dehumidifier => "dehumidifier",
+        }
+    }
+
+    pub fn stored(dev: &Fields) -> Option<Star> {
+        match dev.get(STAR_FIELD).and_then(|v| v.as_str()) {
+            Some("humidifier") => Some(Star::Humidifier),
+            Some("dehumidifier") => Some(Star::Dehumidifier),
+            _ => None,
+        }
+    }
+
+    /// nlclient's settings of it.
+    fn settings(self) -> [&'static str; 2] {
+        match self {
+            Star::Humidifier => ["HUMIDIFIER", ""],
+            Star::Dehumidifier => ["DEHUMIDIFIER", "STAND-ALONE"],
+        }
+    }
+}
+
+/// The devices beside the thermostat, each absent when none is followed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Devices {
+    /// Whether the fan runs, where one other than the equipment's own is followed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan: Option<bool>,
+    /// What the target humidity is kept by, and whether it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub humidity_control: Option<Star>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub humidity_running: bool,
+    /// The room's, %.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub humidity: Option<f64>,
+    /// The cooling's step, °C.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooling_step: Option<f64>,
+}
+
+impl Devices {
+    pub fn parse(arg: &str) -> Result<Devices, String> {
+        // Of a list too, serde would take the fields in turn.
+        if !arg.trim_start().starts_with('{') {
+            return Err("expected a JSON object".into());
+        }
+        let devices: Devices = serde_json::from_str(arg).map_err(|e| e.to_string())?;
+        if devices.humidity.is_some_and(|h| !(0.0..=100.0).contains(&h)) {
+            return Err("expected a humidity of 0-100 %".into());
+        }
+        if devices.cooling_step.is_some_and(|step| !(step > 0.0 && step <= 5.0)) {
+            return Err("expected a cooling step over 0 and up to 5 °C".into());
+        }
+        Ok(devices)
+    }
+
+    /// Whether the cooling takes no tenths: the dial's halves serve it.
+    pub fn halves(&self) -> bool {
+        self.cooling_step.is_some_and(|step| step >= 0.5)
+    }
 }
 
 /// Each status by its name (MQTT) and its number, its place here (Zigbee's
@@ -105,6 +197,16 @@ impl Equipment {
         }
     }
 
+    /// The terminals by nlclient's names, wires then pins, with the * one:
+    /// client.config's own way, as no hvac type has it.
+    fn terminals(self) -> [&'static str; 2] {
+        match self {
+            Equipment::Heat => ["W1,G,Rh,STAR", "W1,Rh,G,STAR"],
+            Equipment::Cool => ["Y1,G,Rc,STAR", "Y1,Rc,G,STAR"],
+            Equipment::HeatCool => ["W1,Y1,G,C,Rh,STAR", "W1,Y1,C,Rh,G,STAR"],
+        }
+    }
+
     /// client.config's backplatesimulationhvactype: 1H, 1C or 1H1C.
     fn hvac_type(self) -> &'static str {
         match self {
@@ -116,24 +218,53 @@ impl Equipment {
 
     /// The terminals nlclient finds with that wiring simulated, as it keeps
     /// them in its settings.
-    fn wiring(self) -> [(&'static str, &'static str); 2] {
+    fn wiring(self, star: Option<Star>) -> [(&'static str, String); 2] {
         let (wires, pins) = match self {
             Equipment::Heat => ("1,0,1,0,0,0,0,0,0,0,1,0,0", "100011000000000"),
             Equipment::Cool => ("0,1,1,0,0,0,0,0,0,1,0,0,0", "010101000000000"),
             Equipment::HeatCool => ("1,1,1,0,0,0,0,0,1,0,1,0,0", "111011000000000"),
         };
+        let (mut wires, mut pins) = (wires.to_owned(), pins.to_owned());
+        if star.is_some() {
+            wires.replace_range(2 * STAR..2 * STAR + 1, "1");
+            pins.replace_range(STAR..STAR + 1, "1");
+        }
         [(WIRING[0], wires), (WIRING[1], pins)]
     }
 }
 
-/// `text`, a client.config, simulating `equipment`, on a base or without one.
-fn configure(text: &str, equipment: Equipment, base: bool) -> Result<String, String> {
+/// client.config's key, of this file's own, for what is on the * terminal,
+/// which nlclient has in its settings alone.
+const KIND: &str = "unfr0zenstar";
+/// The * terminal's place among the wires and among the pins.
+const STAR: usize = 11;
+
+/// `text`, a client.config, simulating `equipment` and what is on the *
+/// terminal, on a base or without one.
+fn configure(text: &str, equipment: Equipment, star: Option<Star>, base: bool) -> Result<String, String> {
     let made_up = if base { "0" } else { "1" };
     let mut out = text.to_string();
+    // Terminals by name, which the stock file may not have; only read where
+    // the type is none.
+    let names = if star.is_some() { equipment.terminals() } else { ["", ""] };
+    // The last is nothing of nlclient's: a kind alone is another config too.
+    let kind = star.map_or("", Star::name);
+    let named = [("backplatesimulationhvacwires", names[0]), ("backplatesimulationhvacpins", names[1]), (KIND, kind)];
+    for (key, value) in named {
+        let start = format!("<a key=\"{key}\" value=\"");
+        if let Some(at) = out.find(&start).map(|at| at + start.len()) {
+            let end = at + out[at..].find('"').ok_or_else(|| format!("unfinished {key} setting"))?;
+            out.replace_range(at..end, value);
+        } else if star.is_some() {
+            let at =
+                out.find("<a key=\"backplatesimulationhvactype\"").ok_or("no backplatesimulationhvactype setting")?;
+            out.insert_str(at, &format!("{start}{value}\"/>\n"));
+        }
+    }
     for (key, value) in [
         ("backplatesimulationrun", made_up),
         ("backplatesimulatetempandhum", made_up),
-        ("backplatesimulationhvactype", equipment.hvac_type()),
+        ("backplatesimulationhvactype", if star.is_some() { "-1" } else { equipment.hvac_type() }),
     ] {
         let start = format!("<a key=\"{key}\" value=\"");
         let at = out.find(&start).ok_or_else(|| format!("no {key} setting"))? + start.len();
@@ -150,14 +281,15 @@ fn on_base() -> bool {
     std::fs::read_to_string(crate::device::current().power.backplate).map_or(true, |text| text.trim() != "0")
 }
 
-/// The equipment to simulate, and client.config as it should be now.
+/// The equipment and the * terminal's to simulate, and client.config as it should be now.
 /// nlclient's own path has the unit's config, or with it bound the last one
 /// written, whose other settings are the unit's too.
-fn wanted(store: &Store, serial: &str) -> Result<(Equipment, String), String> {
+fn wanted(store: &Store, serial: &str) -> Result<(Equipment, Option<Star>, String), String> {
     let dev = store.get(&format!("device.{serial}")).map(|o| o.value).unwrap_or_default();
     let equipment = Equipment::stored(&dev);
     let text = std::fs::read_to_string(STOCK_CONFIG).map_err(|e| format!("{STOCK_CONFIG}: {e}"))?;
-    Ok((equipment, configure(&text, equipment, on_base())?))
+    let star = Star::stored(&dev);
+    Ok((equipment, star, configure(&text, equipment, star, on_base())?))
 }
 
 /// Where the terminals nlclient's settings had before a remote's are kept, a
@@ -166,7 +298,9 @@ fn kept(settings: &Path) -> PathBuf {
     settings.with_file_name("nestlocal-remote-wiring")
 }
 
-const WIRING: [&str; 2] = ["hvac_wires", "hvac_pins"];
+/// Those settings, then those of the * terminal's, which a file kept by an
+/// earlier version lacks: it never changed them.
+const WIRING: [&str; 4] = ["hvac_wires", "hvac_pins", "star_type", "dehumidifier_type"];
 
 /// The base's own hvac_wires on a remote, whose settings have simulated ones.
 pub fn own_wires(settings: &Path) -> Option<String> {
@@ -188,22 +322,38 @@ pub fn withdraw(settings: &Path) -> std::io::Result<()> {
 /// nlclient's config, in place, as nestlocal.init binds this very file, and
 /// the terminals in its settings. Only while nlclient does not run: it writes
 /// its settings back as it stops.
-fn write(equipment: Equipment, text: &str, settings: &Path) -> Result<(), String> {
+fn write(equipment: Equipment, star: Option<Star>, text: &str, settings: &Path) -> Result<(), String> {
     std::fs::create_dir_all(settings_ui::DIR)
         .and_then(|()| std::fs::write(CONFIG, text))
         .map_err(|e| format!("{CONFIG}: {e}"))?;
-    wire(equipment, settings).map_err(|e| format!("{}: {e}", settings.display()))
+    wire(equipment, star, settings).map_err(|e| format!("{}: {e}", settings.display()))
 }
 
-fn wire(equipment: Equipment, settings: &Path) -> std::io::Result<()> {
+fn wire(equipment: Equipment, star: Option<Star>, settings: &Path) -> std::io::Result<()> {
     let before = std::fs::read(settings)?;
-    if !kept(settings).exists() {
-        let own = WIRING.map(|key| String::from_utf8_lossy(nlsettings::value(&before, key).unwrap_or_default()) + "\n");
-        crate::system::durable::replace(&kept(settings), own.concat().as_bytes(), 0o600)?;
+    // Its own, before the first change to each.
+    let mut own = match std::fs::read_to_string(kept(settings)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        own => own.unwrap_or_default(),
+    };
+    let known = own.lines().count();
+    if known < WIRING.len() {
+        for key in &WIRING[known..] {
+            own += &(String::from_utf8_lossy(nlsettings::value(&before, key).unwrap_or_default()) + "\n");
+        }
+        crate::system::durable::replace(&kept(settings), own.as_bytes(), 0o600)?;
     }
     let mut b = before.clone();
-    for (key, value) in equipment.wiring() {
-        b = nlsettings::set(&b, key, value)?;
+    for (key, value) in equipment.wiring(star) {
+        b = nlsettings::set(&b, key, &value)?;
+    }
+    let mut own = own.lines().skip(2);
+    let stars: [&str; 2] = match star {
+        Some(star) => star.settings(),
+        None => std::array::from_fn(|_| own.next().unwrap_or_default()),
+    };
+    for (key, value) in WIRING[2..].iter().zip(stars) {
+        b = if value.is_empty() { nlsettings::remove(&b, key) } else { nlsettings::set(&b, key, value)? };
     }
     if b != before {
         nlsettings::write(settings, &b)?;
@@ -218,7 +368,7 @@ pub fn stopped() -> bool {
 }
 
 /// Stops nlclient, writes its files and starts it again.
-async fn rewire(equipment: Equipment, text: &str, settings: &Path) -> Result<(), String> {
+async fn rewire(equipment: Equipment, star: Option<Star>, text: &str, settings: &Path) -> Result<(), String> {
     if !monit_nlclient("stop").await {
         return Err("monit did not stop nlclient".into());
     }
@@ -226,7 +376,7 @@ async fn rewire(equipment: Equipment, text: &str, settings: &Path) -> Result<(),
     for _ in 0..120 {
         tokio::time::sleep(Duration::from_millis(500)).await;
         if stopped() {
-            written = write(equipment, text, settings);
+            written = write(equipment, star, text, settings);
             break;
         }
     }
@@ -236,11 +386,18 @@ async fn rewire(equipment: Equipment, text: &str, settings: &Path) -> Result<(),
     written
 }
 
-fn show(action: Action) {
+/// What nlclient's switches show: the fan's own, where one is followed, else
+/// the equipment's, whose cooling runs it too, as a conventional system does.
+fn switches(action: Action, devices: &Devices) -> String {
     let on = |state: Action| u8::from(action == state);
-    // Cooling runs the fan too, as a conventional system does.
-    let fan = u8::from(matches!(action, Action::Fan | Action::Cooling));
-    let line = format!("{} {} {fan}\n", on(Action::Heating), on(Action::Cooling));
+    let fan = u8::from(devices.fan.unwrap_or(matches!(action, Action::Fan | Action::Cooling)));
+    let runs = |star: Star| u8::from(devices.humidity_running && devices.humidity_control == Some(star));
+    let (humidify, dehumidify) = (runs(Star::Humidifier), runs(Star::Dehumidifier));
+    format!("{} {} {fan} {humidify} {dehumidify}\n", on(Action::Heating), on(Action::Cooling))
+}
+
+fn show(action: Action, devices: &Devices) {
+    let line = switches(action, devices);
     if let Err(e) = settings_ui::publish(SWITCHES, line.as_bytes()) {
         logf!("remote thermostat: {e}");
     }
@@ -251,11 +408,33 @@ fn show(action: Action) {
 /// its config, as nlclient would not read it.
 pub fn prepare(store: &Store, serial: &str, settings: &Path) {
     if stopped() {
-        if let Err(e) = wanted(store, serial).and_then(|(equipment, text)| write(equipment, &text, settings)) {
+        if let Err(e) =
+            wanted(store, serial).and_then(|(equipment, star, text)| write(equipment, star, &text, settings))
+        {
             logf!("remote thermostat: {e}");
         }
     }
-    show(Action::Idle);
+    show(Action::Idle, &Devices::default());
+    // What an earlier nestlocal was told: Home Assistant tells this one again.
+    show_devices(&Devices::default());
+}
+
+/// The devices' files for the screen: gone with what they tell.
+fn show_devices(devices: &Devices) {
+    let humidity = devices.humidity.map(|h| format!("{:.0}\n", h * 100.0));
+    let halves = devices.halves().then(|| "1\n".to_owned());
+    for (name, text) in [(ROOM_HUMIDITY, humidity), (HALVES, halves)] {
+        let done = match text {
+            Some(text) => settings_ui::publish(name, text.as_bytes()),
+            None => match std::fs::remove_file(Path::new(settings_ui::DIR).join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        };
+        if let Err(e) = done {
+            logf!("remote thermostat: {name}: {e}");
+        }
+    }
 }
 
 type Watcher = Box<dyn Fn() + Send + Sync>;
@@ -265,6 +444,8 @@ type Watcher = Box<dyn Fn() + Send + Sync>;
 pub struct Remote {
     /// Its number, and when it came since boot, counting sleep.
     status: Mutex<Option<(usize, Duration)>>,
+    /// The devices beside it, and when they came.
+    devices: Mutex<Option<(Devices, Duration)>>,
     watchers: Mutex<Vec<Watcher>>,
 }
 
@@ -298,7 +479,7 @@ impl Remote {
             // Shown under the lock, as `expire` does: the file is the last one's.
             let mut now = self.status.lock().unwrap();
             *now = Some((status, boot_time()));
-            show(action.unwrap_or(Action::Idle));
+            show(action.unwrap_or(Action::Idle), &self.devices().unwrap_or_default());
         }
         if status != before {
             self.changed();
@@ -307,12 +488,51 @@ impl Remote {
         Some(crate::fields! {FIELD => equipment.name()})
     }
 
+    /// The devices in force; none before any came, or once they stopped coming.
+    pub fn devices(&self) -> Option<Devices> {
+        let now = self.devices.lock().unwrap();
+        now.filter(|(_, at)| boot_time().saturating_sub(*at) < EXPIRY).map(|(devices, _)| devices)
+    }
+
+    /// Shows the status in force with other devices; under its lock, as `set` does.
+    fn show_again(&self, devices: &Devices) {
+        let status = self.status.lock().unwrap();
+        let known = status.filter(|(_, at)| boot_time().saturating_sub(*at) < EXPIRY);
+        let action = known.and_then(|(number, _)| STATUSES[number].1).map_or(Action::Idle, |(_, action)| action);
+        show(action, devices);
+    }
+
+    /// Takes the devices: nlclient shows them, and what is on the * terminal,
+    /// if it is other than `dev` has, is the change to the device bucket.
+    pub fn set_devices(&self, devices: Devices, dev: &Fields) -> Option<Fields> {
+        let before = self.devices();
+        *self.devices.lock().unwrap() = Some((devices, boot_time()));
+        show_devices(&devices);
+        self.show_again(&devices);
+        if before != Some(devices) {
+            self.changed();
+        }
+        let star = devices.humidity_control;
+        (Star::stored(dev) != star).then(|| crate::fields! {STAR_FIELD => star.map_or("", Star::name)})
+    }
+
+    /// Forgets the devices Home Assistant stopped sending. Whether it did now.
+    fn expire_devices(&self) -> bool {
+        let old = |(_, at): &mut (Devices, Duration)| boot_time().saturating_sub(*at) >= EXPIRY;
+        let expired = self.devices.lock().unwrap().take_if(old).is_some();
+        if expired {
+            show_devices(&Devices::default());
+            self.show_again(&Devices::default());
+        }
+        expired
+    }
+
     /// Forgets a status Home Assistant stopped sending. Whether it did now.
     fn expire(&self) -> bool {
         let mut now = self.status.lock().unwrap();
         let expired = now.take_if(|(_, at)| boot_time().saturating_sub(*at) >= EXPIRY).is_some();
         if expired {
-            show(Action::Idle);
+            show(Action::Idle, &self.devices().unwrap_or_default());
         }
         expired
     }
@@ -343,7 +563,11 @@ pub async fn keep(bridge: Arc<Bridge>, remote: Arc<Remote>, settings: PathBuf) {
             logf!("remote thermostat: no status for {} minutes: shown idle", EXPIRY.as_secs() / 60);
             remote.changed();
         }
-        let Ok((equipment, text)) = wanted(&bridge.store, &bridge.serial) else { continue };
+        if remote.expire_devices() {
+            logf!("remote thermostat: no devices for {} minutes: shown idle, its own humidity", EXPIRY.as_secs() / 60);
+            remote.changed();
+        }
+        let Ok((equipment, star, text)) = wanted(&bridge.store, &bridge.serial) else { continue };
         let same = !unfinished && std::fs::read_to_string(CONFIG).is_ok_and(|now| now == text);
         differs = if same { 0 } else { differs + 1 };
         if differs < SETTLED
@@ -355,7 +579,7 @@ pub async fn keep(bridge: Arc<Bridge>, remote: Arc<Remote>, settings: PathBuf) {
         differs = 0;
         restarted = Some(Instant::now());
         logf!("remote thermostat: other wiring to simulate: restarting nlclient");
-        let rewired = rewire(equipment, &text, &settings).await;
+        let rewired = rewire(equipment, star, &text, &settings).await;
         unfinished = rewired.is_err();
         if let Err(e) = rewired {
             logf!("remote thermostat: {e}");
@@ -381,13 +605,78 @@ mod tests {
 
     #[test]
     fn a_base_keeps_its_sensors_and_none_is_simulated_whole() {
-        let on = configure(STOCK, Equipment::HeatCool, true).unwrap();
+        let on = configure(STOCK, Equipment::HeatCool, None, true).unwrap();
         assert_eq!(values(&on), ["0", "0", "1", "https://127.0.0.1/entry"]);
         // From the last config written, as from the unit's own.
-        let off = configure(&on, Equipment::Heat, false).unwrap();
+        let off = configure(&on, Equipment::Heat, None, false).unwrap();
         assert_eq!(values(&off), ["1", "1", "15", "https://127.0.0.1/entry"]);
-        assert_eq!(configure(&off, Equipment::HeatCool, true).unwrap(), on);
-        assert!(configure("<a key=\"backplatesimulationrun\" value=\"0\"/>", Equipment::Cool, true).is_err());
+        assert_eq!(configure(&off, Equipment::HeatCool, None, true).unwrap(), on);
+        assert!(configure("<a key=\"backplatesimulationrun\" value=\"0\"/>", Equipment::Cool, None, true).is_err());
+    }
+
+    #[test]
+    fn a_humidifier_has_the_terminals_simulated_by_name() {
+        let on = configure(STOCK, Equipment::Heat, Some(Star::Humidifier), true).unwrap();
+        assert_eq!(
+            values(&on),
+            ["0", "0", "W1,G,Rh,STAR", "W1,Rh,G,STAR", "humidifier", "-1", "https://127.0.0.1/entry"]
+        );
+        assert_eq!(configure(&on, Equipment::Heat, Some(Star::Humidifier), true).unwrap(), on, "settled");
+        assert_ne!(configure(&on, Equipment::Heat, Some(Star::Dehumidifier), true).unwrap(), on, "another kind");
+        let both = configure(&on, Equipment::HeatCool, Some(Star::Dehumidifier), true).unwrap();
+        assert_eq!(values(&both)[2..6], ["W1,Y1,G,C,Rh,STAR", "W1,Y1,C,Rh,G,STAR", "dehumidifier", "-1"]);
+        let none = configure(&both, Equipment::HeatCool, None, true).unwrap();
+        assert_eq!(values(&none)[2..6], ["", "", "", "1"], "no names left to read");
+        assert_eq!(configure(&none, Equipment::HeatCool, None, true).unwrap(), none);
+    }
+
+    /// nlclient's names of its wires and pins, in the places its settings keep.
+    #[test]
+    fn the_named_terminals_are_those_of_the_settings() {
+        let wires = ["W1", "Y1", "G", "O/B", "AUX/W2", "", "", "Y2", "C", "Rc", "Rh", "STAR", ""];
+        let pins = ["W1", "Y1", "C", "Rc", "Rh", "G", "O/B", "AUX/W2", "", "Y2", "", "STAR", "", "", ""];
+        for equipment in [Equipment::Heat, Equipment::Cool, Equipment::HeatCool] {
+            let [named_wires, named_pins] = equipment.terminals();
+            let bits = |all: &[&str], named: &str| -> Vec<&'static str> {
+                all.iter().map(|n| if !n.is_empty() && named.split(',').any(|x| x == *n) { "1" } else { "0" }).collect()
+            };
+            let [(_, set_wires), (_, set_pins)] = equipment.wiring(Some(Star::Humidifier));
+            assert_eq!(bits(&wires, named_wires).join(","), set_wires);
+            assert_eq!(bits(&pins, named_pins).concat(), set_pins);
+        }
+    }
+
+    #[test]
+    fn devices_are_shown_beside_the_equipment() {
+        let parse = |text: &str| Devices::parse(text).unwrap();
+        assert_eq!(switches(Action::Cooling, &Devices::default()), "0 1 1 0 0\n");
+        assert_eq!(switches(Action::Cooling, &parse(r#"{"fan":false}"#)), "0 1 0 0 0\n");
+        assert_eq!(switches(Action::Heating, &parse(r#"{"fan":true}"#)), "1 0 1 0 0\n");
+        let running = |kind: &str| parse(&format!(r#"{{"humidity_control":"{kind}","humidity_running":true}}"#));
+        assert_eq!(switches(Action::Idle, &running("humidifier")), "0 0 0 1 0\n");
+        assert_eq!(switches(Action::Idle, &running("dehumidifier")), "0 0 0 0 1\n");
+        assert_eq!(switches(Action::Idle, &parse(r#"{"humidity_control":"humidifier"}"#)), "0 0 0 0 0\n");
+        assert!(parse(r#"{"cooling_step":0.5}"#).halves() && parse(r#"{"cooling_step":1}"#).halves());
+        assert!(!parse(r#"{"cooling_step":0.1}"#).halves() && !parse("{}").halves());
+        for bad in ["", "[]", r#"{"humidity":101}"#, r#"{"cooling_step":0}"#, r#"{"fan":"on"}"#, r#"{"other":1}"#] {
+            assert!(Devices::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn devices_expire_and_only_another_kind_changes_the_bucket() {
+        let remote = Remote::default();
+        assert_eq!(remote.devices(), None);
+        let humidifier = Devices { humidity_control: Some(Star::Humidifier), ..Devices::default() };
+        let change = remote.set_devices(humidifier, &Fields::new()).unwrap();
+        assert_eq!(change, crate::fields! {STAR_FIELD => "humidifier"});
+        assert_eq!(remote.set_devices(Devices { humidity: Some(40.0), ..humidifier }, &change), None);
+        assert_eq!(remote.devices().unwrap().humidity, Some(40.0));
+        assert_eq!(remote.set_devices(Devices::default(), &change), Some(crate::fields! {STAR_FIELD => ""}));
+        assert_eq!(remote.set_devices(Devices::default(), &Fields::new()), None);
+        assert!(!remote.expire_devices());
+        *remote.devices.lock().unwrap() = Some((humidifier, Duration::ZERO));
+        assert_eq!(remote.expire_devices(), boot_time() >= EXPIRY);
     }
 
     #[test]
@@ -406,13 +695,19 @@ mod tests {
     fn the_simulated_terminals_are_the_ones_nlclient_last_saw() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.config");
-        assert!(wire(Equipment::Heat, &path).is_err(), "no settings yet");
+        assert!(wire(Equipment::Heat, None, &path).is_err(), "no settings yet");
         std::fs::write(&path, "<settings>\n  <s key=\"hvac_pins\" value=\"0\"/>\n</settings>\n").unwrap();
         for equipment in [Equipment::Heat, Equipment::Cool, Equipment::HeatCool] {
-            wire(equipment, &path).unwrap();
-            let b = std::fs::read(&path).unwrap();
-            for (key, value) in equipment.wiring() {
-                assert_eq!(nlsettings::value(&b, key), Some(value.as_bytes()));
+            for star in [None, Some(Star::Humidifier), Some(Star::Dehumidifier), None] {
+                wire(equipment, star, &path).unwrap();
+                let b = std::fs::read(&path).unwrap();
+                for (key, value) in equipment.wiring(star) {
+                    assert_eq!(nlsettings::value(&b, key), Some(value.as_bytes()));
+                }
+                let stars = star.map_or(["", ""], Star::settings);
+                for (key, value) in WIRING[2..].iter().zip(stars) {
+                    assert_eq!(nlsettings::value(&b, key).unwrap_or_default(), value.as_bytes());
+                }
             }
         }
     }
@@ -427,14 +722,37 @@ mod tests {
         withdraw(&path).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), stock, "never a remote");
         for equipment in [Equipment::HeatCool, Equipment::Cool] {
-            wire(equipment, &path).unwrap();
+            wire(equipment, Some(Star::Humidifier), &path).unwrap();
             assert_eq!(own_wires(&path).as_deref(), Some("1,0,0,0,0,0,0,0,0,0,1,0,0"));
         }
         withdraw(&path).unwrap();
         let b = std::fs::read(&path).unwrap();
         assert_eq!(nlsettings::value(&b, "hvac_wires"), Some(b"1,0,0,0,0,0,0,0,0,0,1,0,0".as_slice()));
         assert_eq!(nlsettings::value(&b, "hvac_pins"), None);
+        assert_eq!(nlsettings::value(&b, "star_type"), None);
         assert_eq!(own_wires(&path), None);
+    }
+
+    #[test]
+    fn a_humidifier_of_the_units_own_is_kept_too_beside_an_earlier_versions_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.config");
+        let setting = |key: &str| {
+            let b = std::fs::read(&path).unwrap();
+            nlsettings::value(&b, key).map(|v| String::from_utf8_lossy(v).into_owned())
+        };
+        let text = "<settings>\n  <s key=\"hvac_wires\" value=\"1\"/>\n  <s key=\"star_type\" value=\"HUMIDIFIER\"/>\n</settings>\n";
+        std::fs::write(&path, text).unwrap();
+        std::fs::write(kept(&path), "0,1\n0011\n").unwrap();
+        wire(Equipment::Heat, None, &path).unwrap();
+        assert_eq!(setting("star_type").as_deref(), Some("HUMIDIFIER"), "a remote of no other device leaves it");
+        wire(Equipment::Heat, Some(Star::Dehumidifier), &path).unwrap();
+        assert_eq!(setting("star_type").as_deref(), Some("DEHUMIDIFIER"));
+        assert_eq!(setting("dehumidifier_type").as_deref(), Some("STAND-ALONE"));
+        assert_eq!(own_wires(&path).as_deref(), Some("0,1"));
+        withdraw(&path).unwrap();
+        assert_eq!(setting("hvac_wires").as_deref(), Some("0,1"));
+        assert_eq!((setting("star_type").as_deref(), setting("dehumidifier_type")), (Some("HUMIDIFIER"), None));
     }
 
     #[test]

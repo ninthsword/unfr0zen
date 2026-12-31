@@ -201,9 +201,26 @@ impl Bridge {
             .is_some_and(|o| o.value.get("temperature_scale").and_then(Value::as_str) == Some("F"))
     }
 
-    /// What the setpoints written and reported are rounded to.
+    /// What the setpoints written and reported are rounded to: the dial's
+    /// step, halves too while a remote sets a cooling that takes no tenths.
     pub(crate) fn setpoint_step(&self) -> Step {
-        Step::of(self.fahrenheit(), self.rounding.rounded())
+        let shared = self.store.get(&format!("shared.{}", self.serial)).map(|o| o.value).unwrap_or_default();
+        Step::of(self.fahrenheit(), self.rounding.rounded() || self.sets_halves(&shared))
+    }
+
+    /// Whether the unit, by its shared bucket, sets a cooling that takes no tenths.
+    pub(crate) fn sets_halves(&self, shared: &Fields) -> bool {
+        shared.get("target_temperature_type").and_then(Value::as_str) == Some("cool")
+            && self.remote.get().and_then(|remote| remote.devices()).is_some_and(|devices| devices.halves())
+    }
+
+    /// The target humidities taken, %.
+    pub(crate) fn target_humidity(&self) -> std::ops::RangeInclusive<f64> {
+        if self.remote.get().is_some() {
+            crate::thermostat::remote::HUMIDITY
+        } else {
+            10.0..=60.0
+        }
     }
 
     /// Applies one command, from MQTT, Matter or Zigbee (`from`, for the log).
@@ -767,8 +784,8 @@ impl Bridge {
             }
 
             "target_humidity" => match float(arg) {
-                Some(h) if (10.0..=60.0).contains(&h) => device(fields! {"target_humidity" => num(h)}),
-                _ => Err("expected 10-60 %".into()),
+                Some(h) if self.target_humidity().contains(&h) => device(fields! {"target_humidity" => num(h)}),
+                _ => Err(format!("expected {}-{} %", self.target_humidity().start(), self.target_humidity().end())),
             },
 
             "screen_timeout" => {
@@ -899,6 +916,14 @@ impl Bridge {
                 let status = crate::thermostat::remote::parse(arg)?;
                 let dev = self.store.get(&format!("device.{}", self.serial)).map(|o| o.value).unwrap_or_default();
                 Ok(remote.set(status, &dev).map(|change| ("device".into(), change)))
+            }
+
+            // The other devices it stands in for.
+            crate::thermostat::remote::DEVICES => {
+                let remote = self.remote.get().ok_or("this unit is no remote thermostat (-remote)")?;
+                let devices = crate::thermostat::remote::Devices::parse(arg)?;
+                let dev = self.store.get(&format!("device.{}", self.serial)).map(|o| o.value).unwrap_or_default();
+                Ok(remote.set_devices(devices, &dev).map(|change| ("device".into(), change)))
             }
 
             // The filter was changed now: nlclient zeroes its runtime and
@@ -1165,6 +1190,40 @@ mod tests {
         ] {
             assert!(b.fields(name, arg).is_err(), "{name} {arg} accepted");
         }
+    }
+
+    #[test]
+    fn a_remote_takes_the_step_of_the_cooling_it_follows_and_its_own_humidities() {
+        let b = test_bridge();
+        assert!(b.apply("mqtt", "remote_devices", "{}").is_err(), "no remote");
+        assert!(b.fields("target_humidity", "10").is_ok() && b.fields("target_humidity", "65").is_err());
+        let _ = b.remote.set(Default::default());
+        b.store.merge("device.S", &fields! {"temperature_scale" => "C"}, 0, 0, true);
+        for (arg, taken) in [("29", false), ("30", true), ("70", true), ("71", false)] {
+            assert_eq!(b.fields("target_humidity", arg).is_ok(), taken, "{arg}");
+        }
+        b.apply("mqtt", "stock_temperature_rounding", "OFF").unwrap();
+        let target = |mode: &str, devices: &str| {
+            b.apply("mqtt", "remote_devices", devices).unwrap();
+            b.store.merge(
+                "shared.S",
+                &fields! {"target_temperature_type" => mode, "target_temperature" => 24.3},
+                0,
+                0,
+                true,
+            );
+            let (_, change) = b.fields("target", "24.3").unwrap().unwrap();
+            let dev = b.store.get("device.S").unwrap().value;
+            (
+                change["target_temperature"].clone(),
+                b.state(&dev, &b.store.get("shared.S").unwrap().value)["target"].clone(),
+            )
+        };
+        let halves = r#"{"cooling_step":0.5,"humidity_control":"humidifier"}"#;
+        assert_eq!(target("cool", halves), (json!(24.5), json!(24.5)));
+        assert_eq!(target("heat", halves), (json!(24.3), json!(24.3)));
+        assert_eq!(target("cool", r#"{"cooling_step":0.1}"#), (json!(24.3), json!(24.3)));
+        assert_eq!(b.store.get("device.S").unwrap().value[crate::thermostat::remote::STAR_FIELD], "");
     }
 
     #[test]
