@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use crate::cloud::json::{num, unmarshal_object, Fields};
+use crate::cloud::json::{num, number, unmarshal_object, Fields};
 use crate::cloud::weather::HAWeather;
 use crate::fields;
 use crate::logf;
@@ -60,6 +60,7 @@ fn float(arg: &str) -> Option<f64> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     Fahrenheit,
+    Whole,
     Half,
     Tenth,
 }
@@ -85,7 +86,7 @@ impl Step {
     /// In the unit's own scale.
     pub(crate) fn degrees(self) -> f64 {
         match self {
-            Step::Fahrenheit => 1.0,
+            Step::Fahrenheit | Step::Whole => 1.0,
             Step::Half => 0.5,
             Step::Tenth => 0.1,
         }
@@ -101,7 +102,7 @@ fn round_temperature_step(c: f64, limits: Option<(f64, f64)>, step: Step) -> f64
         };
         (to_celsius(degrees) * 100_000.0).round() / 100_000.0
     } else {
-        let per_degree = if step == Step::Tenth { 10.0 } else { 2.0 };
+        let per_degree = 1.0 / step.degrees();
         let steps = (c * per_degree).round();
         let steps = match limits {
             Some((low, high)) => steps.clamp((low * per_degree).ceil(), (high * per_degree).floor()),
@@ -202,16 +203,57 @@ impl Bridge {
     }
 
     /// What the setpoints written and reported are rounded to: the dial's
-    /// step, halves too while a remote sets a cooling that takes no tenths.
+    /// step.
     pub(crate) fn setpoint_step(&self) -> Step {
-        let shared = self.store.get(&format!("shared.{}", self.serial)).map(|o| o.value).unwrap_or_default();
-        Step::of(self.fahrenheit(), self.rounding.rounded() || self.sets_halves(&shared))
+        let [dev, shared] = ["device", "shared"]
+            .map(|kind| self.store.get(&format!("{kind}.{}", self.serial)).map(|o| o.value).unwrap_or_default());
+        self.rounding.step(&dev, &shared)
     }
 
-    /// Whether the unit, by its shared bucket, sets a cooling that takes no tenths.
-    pub(crate) fn sets_halves(&self, shared: &Fields) -> bool {
-        shared.get("target_temperature_type").and_then(Value::as_str) == Some("cool")
-            && self.remote.get().and_then(|remote| remote.devices()).is_some_and(|devices| devices.halves())
+    /// Before a remote's step becomes another: the targets as they are shown
+    /// now, which the dial leaves between its steps. Shown in other steps
+    /// they would read as set anew, and be set on the device followed.
+    fn settle(&self, rounded: bool, followed: [u32; 2]) {
+        if self.remote.get().is_none() {
+            return;
+        }
+        let [dev, shared] = ["device", "shared"]
+            .map(|kind| self.store.get(&format!("{kind}.{}", self.serial)).map(|o| o.value).unwrap_or_default());
+        let step = self.rounding.step(&dev, &shared);
+        if crate::thermostat::rounding::step(rounded, followed, &dev, &shared) == step {
+            return;
+        }
+        let (mut settled, mut kept) = (Fields::new(), Vec::new());
+        for field in ["target_temperature", "target_temperature_low", "target_temperature_high"] {
+            if let Some(raw) = number(shared.get(field)) {
+                let shown = round_setpoint(raw, step);
+                if shown != raw {
+                    settled.insert(field.into(), num(shown));
+                    kept.push((field, raw, shown));
+                }
+            }
+        }
+        if !settled.is_empty() {
+            settled.insert("target_change_pending".into(), true.into());
+            *self.settled.lock().unwrap() = kept;
+            self.store.merge(&format!("shared.{}", self.serial), &settled, 0, 0, false);
+        }
+    }
+
+    /// Follows devices of so many steps in a degree.
+    fn follow_steps(&self, parts: [u32; 2]) {
+        self.settle(self.rounding.rounded(), parts);
+        self.rounding.follow(parts);
+    }
+
+    /// Forgets the devices beside a remote that stopped coming. Whether it did now.
+    pub(crate) fn expire_devices(&self, remote: &crate::thermostat::remote::Remote) -> bool {
+        let _applying = self.applying.lock().unwrap();
+        if !remote.devices_are_old() {
+            return false;
+        }
+        self.follow_steps([0, 0]);
+        remote.expire_devices()
     }
 
     /// The target humidities taken, %.
@@ -263,7 +305,10 @@ impl Bridge {
         }
         if name == "stock_temperature_rounding" {
             return on_off(arg)
-                .and_then(|rounded| self.rounding.set(rounded))
+                .and_then(|rounded| {
+                    self.settle(rounded, self.rounding.followed());
+                    self.rounding.set(rounded)
+                })
                 .inspect_err(|e| logf!("{from}: stock_temperature_rounding {arg:?}: {e}"));
         }
         if name == "theme" {
@@ -520,7 +565,7 @@ impl Bridge {
                     &self.serial,
                     chrono::Utc::now().timestamp(),
                     crate::thermostat::setpoint_change::Source::External,
-                    self.rounding.rounded(),
+                    &self.rounding,
                 )?;
             }
             if objects[&expected.key].value != native || objects.get(&shared_key).is_some_and(|o| o.value != shared) {
@@ -923,6 +968,7 @@ impl Bridge {
                 let remote = self.remote.get().ok_or("this unit is no remote thermostat (-remote)")?;
                 let devices = crate::thermostat::remote::Devices::parse(arg)?;
                 let dev = self.store.get(&format!("device.{}", self.serial)).map(|o| o.value).unwrap_or_default();
+                self.follow_steps(devices.parts());
                 Ok(remote.set_devices(devices, &dev).map(|change| ("device".into(), change)))
             }
 
@@ -1193,7 +1239,7 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_takes_the_step_of_the_cooling_it_follows_and_its_own_humidities() {
+    fn a_remote_takes_the_step_of_what_it_sets_and_its_own_humidities() {
         let b = test_bridge();
         assert!(b.apply("mqtt", "remote_devices", "{}").is_err(), "no remote");
         assert!(b.fields("target_humidity", "10").is_ok() && b.fields("target_humidity", "65").is_err());
@@ -1219,11 +1265,58 @@ mod tests {
                 b.state(&dev, &b.store.get("shared.S").unwrap().value)["target"].clone(),
             )
         };
-        let halves = r#"{"cooling_step":0.5,"humidity_control":"humidifier"}"#;
+        let halves = r#"{"step":0.1,"cooling_step":0.5,"humidity_control":"humidifier"}"#;
         assert_eq!(target("cool", halves), (json!(24.5), json!(24.5)));
         assert_eq!(target("heat", halves), (json!(24.3), json!(24.3)));
-        assert_eq!(target("cool", r#"{"cooling_step":0.1}"#), (json!(24.3), json!(24.3)));
+        assert_eq!(target("cool", r#"{"step":1,"cooling_step":0.1}"#), (json!(24.3), json!(24.3)));
+        assert_eq!(target("heat", r#"{"step":1,"cooling_step":0.1}"#), (json!(24), json!(24)));
+        assert_eq!(target("heat", r#"{"step":0.5}"#), (json!(24.5), json!(24.5)));
+        assert_eq!(target("cool", r#"{"step":1}"#), (json!(24), json!(24)), "it cools itself");
+        b.apply("mqtt", "stock_temperature_rounding", "ON").unwrap();
+        assert_eq!(target("heat", r#"{"step":1}"#), (json!(24), json!(24)));
+        assert_eq!(target("heat", r#"{"step":0.1}"#), (json!(24.5), json!(24.5)), "no finer than its own");
         assert_eq!(b.store.get("device.S").unwrap().value[crate::thermostat::remote::STAR_FIELD], "");
+
+        // What the dial shows stays as the step gets finer, or is forgotten.
+        let dial = |raw: f64| {
+            b.store.merge("shared.S", &fields! {"target_temperature" => raw}, 0, 0, true);
+        };
+        let shown = || {
+            let buckets = b.buckets();
+            b.state(&buckets["device"], &buckets["shared"])["target"].clone()
+        };
+        // As once the unit has taken what it was sent.
+        let confirm = || b.store.confirm("shared.S", b.store.get("shared.S").unwrap().revision);
+        b.apply("mqtt", "stock_temperature_rounding", "OFF").unwrap();
+        target("heat", r#"{"step":1}"#);
+        let change = b.store.get("shared.S").unwrap().setpoint_change;
+        dial(24.4);
+        confirm();
+        assert_eq!(b.store.get("shared.S").unwrap().setpoint_change, change, "24 all the same");
+        b.apply("mqtt", "remote_devices", r#"{"step":0.5}"#).unwrap();
+        assert!(b.store.get("shared.S").unwrap().unconfirmed.is_some());
+        assert_eq!(shown(), json!(24), "also before the unit takes it");
+        confirm();
+        assert_eq!(shown(), json!(24));
+        dial(24.4);
+        assert_eq!(shown(), json!(24.5));
+        b.apply("mqtt", "remote_devices", "{}").unwrap();
+        assert_eq!(shown(), json!(24.5));
+        assert_eq!(b.store.get("shared.S").unwrap().value["target_temperature"], json!(24.5));
+        b.apply("mqtt", "remote_devices", r#"{"step":1}"#).unwrap();
+        dial(23.4);
+        let remote = b.remote.get().unwrap();
+        assert!(!b.expire_devices(remote));
+        remote.age_devices();
+        if b.expire_devices(remote) {
+            assert_eq!(shown(), json!(23));
+        }
+
+        let own = test_bridge();
+        own.store.merge("device.S", &fields! {"temperature_scale" => "C"}, 0, 0, true);
+        own.store.merge("shared.S", &fields! {"target_temperature" => 22.4}, 0, 0, true);
+        own.apply("mqtt", "stock_temperature_rounding", "OFF").unwrap();
+        assert_eq!(own.store.get("shared.S").unwrap().value["target_temperature"], json!(22.4), "no remote");
     }
 
     #[test]

@@ -112,6 +112,10 @@ fn discovery_follows_the_equipment() {
     assert_eq!((step("C"), step("F")), (json!(0.1), json!(1)), "without it, tenths in °C alone");
     b.apply("mqtt", "stock_temperature_rounding", "ON").unwrap();
     assert_eq!(step("C"), json!(0.5), "the stock rounding, half a °C");
+    let _ = b.remote.set(Default::default());
+    b.apply("mqtt", "remote_devices", r#"{"step":1}"#).unwrap();
+    assert_eq!((step("C"), step("F")), (json!(1), json!(1)), "that of what a remote follows");
+    assert_eq!(precision(&obj(json!({"temperature_scale": "C"}))), json!(0.5), "the room's all the same");
 }
 
 #[test]

@@ -1109,11 +1109,12 @@ static int tenths(void) {
     return off;
 }
 /* What nestlocal's remote thermostat (thermostat/remote.rs) keeps for the
- * screen: 1 where the cooling followed takes half degrees, and the
- * room's humidity, in hundredths of a %. The first number of `path`, or -1,
+ * screen: the steps in a degree, 1, 2 or 10, of the thermostat followed and of
+ * the cooling beside it, and the room's humidity, in hundredths of a %. The first number of `path`, or -1,
  * read at most once a second. */
 #define REMOTE          "/var/run/unfr0zen/remote"
-#define REMOTE_HALVES   "/var/run/unfr0zen/remote.halves"
+#define REMOTE_PARTS    "/var/run/unfr0zen/remote.parts"
+#define REMOTE_COOLING  "/var/run/unfr0zen/remote.cooling_parts"
 #define REMOTE_HUMIDITY "/var/run/unfr0zen/remote.humidity"
 struct kept_number {
     const char *path;
@@ -1137,14 +1138,33 @@ static int kept_number(struct kept_number *kept) {
     }
     return kept->value;
 }
-/* Whether the dial goes by tenths now: not while it sets a cooling that takes
- * halves. */
-#define MODE_COOL 1 /* of native_mode */
+/* The modes the library knows: heat, cool and heat-cool (0 to 2) and eco (4);
+ * it shows any other as off. */
+#define MODE_HEAT 0
+#define MODE_COOL 1
+#define MODE_ECO  4
+#define MODE_OFF  0xff
 static unsigned native_mode(void *g);
-static int dial_tenths(void) {
-    static struct kept_number halves = {.path = REMOTE_HALVES};
+/* Whether the dial last drawn was in °F, which has a step of its own. */
+static int dial_fahrenheit;
+/* The steps in a degree the dial goes by now: 2, or 10 without the stock
+ * rounding, and no finer than those of what it sets on a remote. Eco's
+ * temperatures are the unit's own. */
+static int dial_parts(void) {
+    static struct kept_number followed = {.path = REMOTE_PARTS}, cooling = {.path = REMOTE_COOLING};
     void *g = atomic_load(&globals);
-    return tenths() && !(kept_number(&halves) == 1 && g && native_mode(g) == MODE_COOL);
+    int own = tenths() ? 10 : 2;
+    unsigned mode = g ? native_mode(g) : MODE_OFF;
+    if (dial_fahrenheit || mode == MODE_ECO)
+        return own;
+    int told = mode == MODE_COOL ? kept_number(&cooling) : 0;
+    if (told <= 0)
+        told = kept_number(&followed);
+    return told > 0 && told < own ? told : own;
+}
+/* A target for a theme, which draws finer ones to the half degree. */
+static float theme_target(int t) {
+    return dial_parts() == 1 ? (float)in_steps(t, 1) : from_fixed(t);
 }
 /* Whether nlclient's own figures are being drawn. */
 static int drawing_figures;
@@ -1155,7 +1175,7 @@ static int stock_figures(void *layer, void *ctx) {
     return result;
 }
 static int moved(int before, int after) {
-    return step_moved(before, after, dial_tenths());
+    return step_moved(before, after, dial_parts());
 }
 /* Whether the weather's places are changed; and of the temperature it last
  * wrote, whether it is shown as the dial's and too wide for its full size. */
@@ -1251,7 +1271,7 @@ static void split(int fahrenheit, int t, int *whole, int *part, int *below) {
         /* The text function's options: its fifth argument, 0x50 up its stack,
          * where `below` is 0x14 up. */
         int weather = below[(0x50 - 0x14) / 4] & TEXT_WEATHER, fine = weather && tenths();
-        split_degrees(fahrenheit, t, whole, part, below, 1, fine);
+        split_degrees(fahrenheit, t, whole, part, below, 1, fine ? 10 : 2);
         if (weather && !fine) {
             *part = 0;
             *below = *whole < 0;
@@ -1262,7 +1282,9 @@ static void split(int fahrenheit, int t, int *whole, int *part, int *below) {
         }
         return;
     }
-    split_degrees(fahrenheit, t, whole, part, below, drawing_figures, drawing_figures && dial_tenths());
+    if (drawing_figures)
+        dial_fahrenheit = fahrenheit;
+    split_degrees(fahrenheit, t, whole, part, below, drawing_figures, drawing_figures ? dial_parts() : 2);
 }
 /* Settings' carousel previews keep the target visible while its home layer
  * is faded. */
@@ -1329,11 +1351,6 @@ static void profile_frame(long long entered, long long painted, long long drawn)
     period = paint = blit = before = 0;
     frames = 0;
 }
-/* The modes the library knows: heat, cool and heat-cool (0 to 2) and eco (4);
- * it shows any other as off. */
-#define MODE_HEAT 0
-#define MODE_ECO  4
-#define MODE_OFF  0xff
 /* The native mode, as the library knows it. A schedule's mode has emergency
  * heat for 4, and the system off and eco apart. */
 static unsigned native_mode(void *g) {
@@ -1474,14 +1491,16 @@ static int draw(void *layer, void *ctx) {
     }
     void *g = PTR(layer, LAYER_GLOBALS);
     /* Native setpoints are Celsius 16.16; themes use the selected unit. */
-    float target = from_fixed(VIRTUAL(int_fn, g, target_slot)(g));
     int fahrenheit = VIRTUAL(int_fn, g, fahrenheit_slot)(g);
+    dial_fahrenheit = fahrenheit;
+    float (*of)(int) = fahrenheit ? from_fixed : theme_target;
+    float target = of(VIRTUAL(int_fn, g, target_slot)(g));
     atomic_store(&native_target, fahrenheit ? target * 1.8f + 32.0f : target);
     struct native_theme_state state = {
         .target = target,
         .current = from_fixed(NATIVE(int_fn, current_temperature)(g)),
-        .low = from_fixed(VIRTUAL(int_fn, g, low_slot)(g)),
-        .high = from_fixed(VIRTUAL(int_fn, g, high_slot)(g)),
+        .low = of(VIRTUAL(int_fn, g, low_slot)(g)),
+        .high = of(VIRTUAL(int_fn, g, high_slot)(g)),
         .humidity = from_fixed(NATIVE(int_fn, current_humidity)(g)),
         .unit = (unsigned)fahrenheit,
         .mode = native_mode(g),

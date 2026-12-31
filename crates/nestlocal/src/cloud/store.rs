@@ -346,7 +346,7 @@ impl Store {
                         }
                     },
                     now,
-                    self.rounding.rounded(),
+                    &self.rounding,
                 );
             }
             if from_device {
@@ -463,7 +463,7 @@ impl Store {
                         o,
                         |_, _| crate::thermostat::setpoint_change::Source::External,
                         now,
-                        self.rounding.rounded(),
+                        &self.rounding,
                     );
                 }
                 let value_changed = old.is_none_or(|old| old.value != o.value);

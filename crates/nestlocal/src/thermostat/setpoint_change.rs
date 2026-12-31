@@ -8,8 +8,10 @@
 //! or screen) otherwise. A timed hold expiring resumes the week: the
 //! schedule's too.
 
-use crate::cloud::json::{number, sprint, Fields};
+use crate::cloud::json::{number, Fields};
 use crate::cloud::store::Object;
+use crate::thermostat::commands::{round_setpoint, Step};
+use crate::thermostat::rounding::Rounding;
 use serde::{Deserialize, Serialize};
 
 /// Where a change came from.
@@ -58,11 +60,8 @@ fn moved(before: Option<f64>, after: Option<f64>) -> Option<f64> {
 }
 
 /// The change of the first target that moved from `before` to `after`, as
-/// reported in the scale of the device bucket `dev`, with the stock rounding
-/// (`rounded`) or without.
-pub fn amount(dev: &Fields, before: &Fields, after: &Fields, rounded: bool) -> Option<i16> {
-    use crate::thermostat::commands::{round_setpoint, Step};
-    let step = Step::of(sprint(dev.get("temperature_scale")) == "F", rounded);
+/// reported in the dial's `step`.
+pub(crate) fn amount(before: &Fields, after: &Fields, step: Step) -> Option<i16> {
     let shown = |f: &Fields, t: &str| Some(crate::units::hundredths(round_setpoint(number(f.get(t))?, step)));
     TARGETS.iter().find_map(|t| {
         let delta = moved(shown(before, t), shown(after, t))?;
@@ -71,8 +70,8 @@ pub fn amount(dev: &Fields, before: &Fields, after: &Fields, rounded: bool) -> O
 }
 
 /// Records on `shared` a change of its targets from `before`, if one moved.
-pub fn record(dev: &Fields, before: &Fields, shared: &mut Object, source: Source, now: i64, rounded: bool) {
-    if let Some(amount) = amount(dev, before, &shared.value, rounded) {
+pub fn record(dev: &Fields, before: &Fields, shared: &mut Object, source: Source, now: i64, rounding: &Rounding) {
+    if let Some(amount) = amount(before, &shared.value, rounding.step(dev, &shared.value)) {
         shared.setpoint_change = Some(Change { source, amount, at: now });
     }
 }
@@ -123,12 +122,12 @@ pub fn on_write(
     o: &mut Object,
     source: impl FnOnce(&Fields, Option<Change>) -> Source,
     now: i64,
-    rounded: bool,
+    rounding: &Rounding,
 ) {
     if !o.key.starts_with("shared.") || old.setpoint_change != o.setpoint_change {
         return;
     }
-    if let Some(amount) = amount(dev, &old.value, &o.value, rounded) {
+    if let Some(amount) = amount(&old.value, &o.value, rounding.step(dev, &o.value)) {
         let source = source(&o.value, old.setpoint_change);
         o.setpoint_change = Some(Change { source, amount, at: now });
     }
@@ -155,37 +154,35 @@ mod tests {
 
     #[test]
     fn the_amount_is_the_first_moved_target_as_shown_in_hundredths() {
-        let c = fields! {"temperature_scale" => "C"};
         let before = fields! {"target_temperature" => 20.0, "target_temperature_low" => 18.0};
         assert_eq!(
-            amount(&c, &before, &fields! {"target_temperature" => 21.5, "target_temperature_low" => 18.0}, true),
+            amount(&before, &fields! {"target_temperature" => 21.5, "target_temperature_low" => 18.0}, Step::Half),
             Some(150)
         );
         assert_eq!(
-            amount(&c, &before, &fields! {"target_temperature" => 20.0, "target_temperature_low" => 17.5}, true),
+            amount(&before, &fields! {"target_temperature" => 20.0, "target_temperature_low" => 17.5}, Step::Half),
             Some(-50)
         );
         assert_eq!(
-            amount(&c, &before, &fields! {"target_temperature" => 20.01, "target_temperature_low" => 18.0}, true),
+            amount(&before, &fields! {"target_temperature" => 20.01, "target_temperature_low" => 18.0}, Step::Half),
             None
         );
         assert_eq!(
-            amount(&c, &before, &fields! {"target_temperature_low" => 18.0}, true),
+            amount(&before, &fields! {"target_temperature_low" => 18.0}, Step::Half),
             None,
             "a target gone is no change"
         );
         // The dial's targets fall between the screen's steps.
         let dial = |t: f64| fields! {"target_temperature" => t};
-        assert_eq!(amount(&c, &dial(19.636), &dial(19.976), true), Some(50), "19.5 to 20 on the screen");
-        assert_eq!(amount(&c, &dial(19.976), &dial(20.2), true), None, "20 on the screen both times");
-        let f = fields! {"temperature_scale" => "F"};
-        assert_eq!(amount(&f, &dial(20.0), &dial(20.4), true), Some(56), "68 to 69 °F");
-        assert_eq!(amount(&f, &dial(20.0), &dial(20.2), true), None, "68 °F both times");
+        assert_eq!(amount(&dial(19.636), &dial(19.976), Step::Half), Some(50), "19.5 to 20 on the screen");
+        assert_eq!(amount(&dial(19.976), &dial(20.2), Step::Half), None, "20 on the screen both times");
+        assert_eq!(amount(&dial(20.0), &dial(20.4), Step::Fahrenheit), Some(56), "68 to 69 °F");
+        assert_eq!(amount(&dial(20.0), &dial(20.2), Step::Fahrenheit), None, "68 °F both times");
         // Without the stock rounding they are reported to the tenth in °C.
-        assert_eq!(amount(&c, &dial(22.8), &dial(22.89453), false), Some(10), "22.8 to 22.9");
-        assert_eq!(amount(&c, &dial(21.2), &dial(21.3), false), Some(10), "not the half degree the screen moves");
-        assert_eq!(amount(&c, &dial(22.88), &dial(22.92), false), None, "22.9 both times");
-        assert_eq!(amount(&f, &dial(20.0), &dial(20.2), false), None, "whole °F still");
+        assert_eq!(amount(&dial(22.8), &dial(22.89453), Step::Tenth), Some(10), "22.8 to 22.9");
+        assert_eq!(amount(&dial(21.2), &dial(21.3), Step::Tenth), Some(10), "not the half degree the screen moves");
+        assert_eq!(amount(&dial(22.88), &dial(22.92), Step::Tenth), None, "22.9 both times");
+        assert_eq!(amount(&dial(20.0), &dial(20.2), Step::Fahrenheit), None, "whole °F still");
     }
 
     #[test]

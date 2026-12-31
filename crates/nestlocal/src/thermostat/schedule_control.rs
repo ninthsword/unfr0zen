@@ -340,7 +340,7 @@ impl Bridge {
                         &self.serial,
                         now,
                         crate::thermostat::setpoint_change::Source::Schedule,
-                        self.rounding.rounded(),
+                        &self.rounding,
                     )?;
                 } else if catalog.control.values().all(|c| c.saved.is_none()) {
                     if let Some(learning) = catalog.learning.take() {
@@ -470,7 +470,7 @@ pub(crate) fn resume(
     serial: &str,
     now: i64,
     source: crate::thermostat::setpoint_change::Source,
-    rounded: bool,
+    rounding: &crate::thermostat::rounding::Rounding,
 ) -> Result<(), String> {
     let shared = objects.get(&format!("shared.{serial}")).map(|o| o.value.clone()).unwrap_or_default();
     let object = objects.get_mut(&format!("schedule.{serial}")).ok_or("no schedule bucket yet")?;
@@ -506,7 +506,7 @@ pub(crate) fn resume(
         let before = shared.value.clone();
         shared.value.extend(due);
         shared.value.insert("target_change_pending".into(), true.into());
-        crate::thermostat::setpoint_change::record(&dev, &before, shared, source, now, rounded);
+        crate::thermostat::setpoint_change::record(&dev, &before, shared, source, now, rounding);
     }
     Ok(())
 }
@@ -810,7 +810,7 @@ mod tests {
         b.store.merge("shared.S", &fields! {"target_temperature" => 22}, 0, 0, true);
         b.store
             .transaction(|objects| {
-                resume(objects, "S", NOW, crate::thermostat::setpoint_change::Source::External, true)
+                resume(objects, "S", NOW, crate::thermostat::setpoint_change::Source::External, &Default::default())
             })
             .unwrap();
         assert_eq!(b.store.get("shared.S").unwrap().value["target_temperature"], 22);

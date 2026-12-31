@@ -20,7 +20,8 @@
 //!
 //! What else Home Assistant has it stand in for comes beside that, as JSON
 //! over MQTT alone (`Devices`): a fan, a humidifier or dehumidifier on the
-//! simulated * terminal, the room's humidity, and the step of the cooling.
+//! simulated * terminal, the room's humidity, and the steps of the
+//! thermostat and of the cooling, which the dial goes by.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -51,9 +52,11 @@ pub const STAR_FIELD: &str = "unfr0zen_remote_star";
 pub const HUMIDITY: std::ops::RangeInclusive<f64> = 30.0..=70.0;
 /// "heat cool fan humidify dehumidify", 0 or 1 each: what nlclient shows running.
 const SWITCHES: &str = "remote";
-/// 1 while the followed cooling takes half degrees, and the room's humidity in
-/// hundredths of a %, or nothing (platform/common/theme/theme.c).
-const HALVES: &str = "remote.halves";
+/// The steps in a degree of the thermostat followed and of the cooling beside
+/// it, and the room's humidity in hundredths of a %, or nothing
+/// (platform/common/theme/theme.c).
+const PARTS: &str = "remote.parts";
+const COOLING_PARTS: &str = "remote.cooling_parts";
 const ROOM_HUMIDITY: &str = "remote.humidity";
 /// How long a status counts: Home Assistant sends it again every 5 minutes.
 const EXPIRY: Duration = Duration::from_secs(15 * 60);
@@ -128,7 +131,10 @@ pub struct Devices {
     /// The room's, %.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub humidity: Option<f64>,
-    /// The cooling's step, °C.
+    /// The step of the thermostat itself, °C.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    /// The cooling's, where another device cools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooling_step: Option<f64>,
 }
@@ -143,15 +149,25 @@ impl Devices {
         if devices.humidity.is_some_and(|h| !(0.0..=100.0).contains(&h)) {
             return Err("expected a humidity of 0-100 %".into());
         }
-        if devices.cooling_step.is_some_and(|step| !(step > 0.0 && step <= 5.0)) {
-            return Err("expected a cooling step over 0 and up to 5 °C".into());
+        if [devices.step, devices.cooling_step].into_iter().flatten().any(|step| !(step > 0.0 && step <= 5.0)) {
+            return Err("expected a step over 0 and up to 5 °C".into());
         }
         Ok(devices)
     }
 
-    /// Whether the cooling takes no tenths: the dial's halves serve it.
-    pub fn halves(&self) -> bool {
-        self.cooling_step.is_some_and(|step| step >= 0.5)
+    /// The steps in a degree of the thermostat and of the cooling, 0 for none.
+    pub fn parts(&self) -> [u32; 2] {
+        [self.step, self.cooling_step].map(|step| step.map_or(0, parts))
+    }
+}
+
+/// The dial's steps in a degree that a device's `step` takes all of: one of
+/// the dial's between two of them goes by the coarser.
+fn parts(step: f64) -> u32 {
+    match step {
+        s if s <= 0.101 => 10,
+        s if s <= 0.501 => 2,
+        _ => 1,
     }
 }
 
@@ -422,8 +438,8 @@ pub fn prepare(store: &Store, serial: &str, settings: &Path) {
 /// The devices' files for the screen: gone with what they tell.
 fn show_devices(devices: &Devices) {
     let humidity = devices.humidity.map(|h| format!("{:.0}\n", h * 100.0));
-    let halves = devices.halves().then(|| "1\n".to_owned());
-    for (name, text) in [(ROOM_HUMIDITY, humidity), (HALVES, halves)] {
+    let [followed, cooling] = devices.parts().map(|n| (n != 0).then(|| format!("{n}\n")));
+    for (name, text) in [(ROOM_HUMIDITY, humidity), (PARTS, followed), (COOLING_PARTS, cooling)] {
         let done = match text {
             Some(text) => settings_ui::publish(name, text.as_bytes()),
             None => match std::fs::remove_file(Path::new(settings_ui::DIR).join(name)) {
@@ -516,8 +532,21 @@ impl Remote {
         (Star::stored(dev) != star).then(|| crate::fields! {STAR_FIELD => star.map_or("", Star::name)})
     }
 
+    /// Whether Home Assistant stopped sending the devices, and they are still kept.
+    pub fn devices_are_old(&self) -> bool {
+        self.devices.lock().unwrap().is_some_and(|(_, at)| boot_time().saturating_sub(at) >= EXPIRY)
+    }
+
+    /// Has the devices as old as the unit's start.
+    #[cfg(test)]
+    pub fn age_devices(&self) {
+        if let Some((_, at)) = &mut *self.devices.lock().unwrap() {
+            *at = Duration::ZERO;
+        }
+    }
+
     /// Forgets the devices Home Assistant stopped sending. Whether it did now.
-    fn expire_devices(&self) -> bool {
+    pub fn expire_devices(&self) -> bool {
         let old = |(_, at): &mut (Devices, Duration)| boot_time().saturating_sub(*at) >= EXPIRY;
         let expired = self.devices.lock().unwrap().take_if(old).is_some();
         if expired {
@@ -563,7 +592,7 @@ pub async fn keep(bridge: Arc<Bridge>, remote: Arc<Remote>, settings: PathBuf) {
             logf!("remote thermostat: no status for {} minutes: shown idle", EXPIRY.as_secs() / 60);
             remote.changed();
         }
-        if remote.expire_devices() {
+        if bridge.expire_devices(&remote) {
             logf!("remote thermostat: no devices for {} minutes: shown idle, its own humidity", EXPIRY.as_secs() / 60);
             remote.changed();
         }
@@ -656,9 +685,20 @@ mod tests {
         assert_eq!(switches(Action::Idle, &running("humidifier")), "0 0 0 1 0\n");
         assert_eq!(switches(Action::Idle, &running("dehumidifier")), "0 0 0 0 1\n");
         assert_eq!(switches(Action::Idle, &parse(r#"{"humidity_control":"humidifier"}"#)), "0 0 0 0 0\n");
-        assert!(parse(r#"{"cooling_step":0.5}"#).halves() && parse(r#"{"cooling_step":1}"#).halves());
-        assert!(!parse(r#"{"cooling_step":0.1}"#).halves() && !parse("{}").halves());
-        for bad in ["", "[]", r#"{"humidity":101}"#, r#"{"cooling_step":0}"#, r#"{"fan":"on"}"#, r#"{"other":1}"#] {
+        for (step, want) in [(0.05, 10), (0.1, 10), (0.2, 2), (0.25, 2), (0.5, 2), (1.0, 1), (2.0, 1)] {
+            assert_eq!(parts(step), want, "{step}");
+        }
+        assert_eq!(parse(r#"{"step":1,"cooling_step":0.5}"#).parts(), [1, 2]);
+        assert_eq!((parse(r#"{"step":0.1}"#).parts(), parse("{}").parts()), ([10, 0], [0, 0]));
+        for bad in [
+            "",
+            "[]",
+            r#"{"humidity":101}"#,
+            r#"{"cooling_step":0}"#,
+            r#"{"step":6}"#,
+            r#"{"fan":"on"}"#,
+            r#"{"other":1}"#,
+        ] {
             assert!(Devices::parse(bad).is_err(), "{bad}");
         }
     }

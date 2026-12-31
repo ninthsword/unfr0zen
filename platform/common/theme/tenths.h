@@ -2,7 +2,8 @@
  * finer than it shows: turning the ring clicks as it passes from one half
  * degree to the next, and the big figures are the whole degrees with a small
  * "5" beside them on a half. While stock_temperature_rounding is off both go
- * by tenths instead, the small figure any digit.
+ * by tenths instead, the small figure any digit; a remote goes by the step of
+ * what it follows, down to whole degrees.
  *
  * Three places in nlclient's code change, as unfr0zen-core's nlclient::tenths
  * finds them: the ring's test of the two setpoints calls moved() (CLICK), the
@@ -104,15 +105,15 @@ static inline void fit_words(uint32_t *words, uint32_t at, uint32_t jump) {
 static inline int in_steps(int t, int parts) {
     return (t * parts + 0x8000) >> 16;
 }
-/* Whether a turn from `before` to `after` clicks. */
-static inline int step_moved(int before, int after, int tenths) {
-    int parts = tenths ? 10 : 2;
+/* Whether a turn from `before` to `after` clicks, in steps of 1/`parts`. */
+static inline int step_moved(int before, int after, int parts) {
     return in_steps(before, parts) != in_steps(after, parts);
 }
 /* nlclient's split of a Celsius 16.16 temperature: the whole degrees, the
  * part beside them and whether it is below 0. `figures` for the dial's
- * figures, whose part is the digit drawn; others take 1 for a half. */
-static inline void split_degrees(int fahrenheit, int t, int *whole, int *part, int *below, int figures, int tenths) {
+ * figures, in steps of 1/`parts` degree, whose part is the digit drawn;
+ * others take 1 for a half. */
+static inline void split_degrees(int fahrenheit, int t, int *whole, int *part, int *below, int figures, int parts) {
     int size = t < 0 ? -t : t;
     if (fahrenheit) {
         int scaled = (size * 9 + 2) / 5;
@@ -121,12 +122,13 @@ static inline void split_degrees(int fahrenheit, int t, int *whole, int *part, i
         *below = *whole < 0;
         return;
     }
-    int parts = figures && tenths ? 10 : 2, steps = in_steps(size, parts);
+    parts = figures ? parts : 2;
+    int steps = in_steps(size, parts);
     *below = t < 0 && steps;
     *whole = *below ? -(steps / parts) : steps / parts;
     *part = steps % parts;
-    if (figures && parts == 2)
-        *part *= 5;
+    if (figures)
+        *part *= 10 / parts;
 }
 /* How many characters a weather text has before its decimal mark or its degree
  * sign: its sign and digits. */

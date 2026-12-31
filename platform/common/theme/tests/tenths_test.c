@@ -1,4 +1,4 @@
-/* The dial's clicks and figures in half degrees and in tenths. */
+/* The dial's clicks and figures in whole and half degrees and in tenths. */
 #include "../tenths.h"
 
 #include <assert.h>
@@ -6,38 +6,41 @@
 
 #define C(degrees) ((int)((degrees) * 65536 + 0.5))
 
-static void shows(double degrees, int tenths, int whole, int part) {
+static void shows(double degrees, int parts, int whole, int part) {
     int w, p, below;
-    split_degrees(0, C(degrees), &w, &p, &below, 1, tenths);
+    split_degrees(0, C(degrees), &w, &p, &below, 1, parts);
     assert(w == whole && p == part && !below);
 }
 
 int main(void) {
-    assert(step_moved(C(22.84), C(22.86), 1) && step_moved(C(22.86), C(22.84), 1));
-    assert(!step_moved(C(22.76), C(22.84), 1) && !step_moved(C(22.84), C(22.86), 0));
-    assert(step_moved(C(22.74), C(22.76), 0));
-    int clicks[2] = {0, 0};
+    assert(step_moved(C(22.84), C(22.86), 10) && step_moved(C(22.86), C(22.84), 10));
+    assert(!step_moved(C(22.76), C(22.84), 10) && !step_moved(C(22.84), C(22.86), 2));
+    assert(step_moved(C(22.74), C(22.76), 2));
+    const int parts[] = {1, 2, 10};
+    int clicks[3] = {0, 0, 0};
     for (int t = C(15); t < C(25); t += 256)
-        for (int tenths = 0; tenths < 2; tenths++)
-            clicks[tenths] += step_moved(t, t + 256, tenths);
-    assert(clicks[0] == 20 && clicks[1] == 100);
+        for (int i = 0; i < 3; i++)
+            clicks[i] += step_moved(t, t + 256, parts[i]);
+    assert(clicks[0] == 10 && clicks[1] == 20 && clicks[2] == 100);
 
-    shows(22.0, 1, 22, 0);
-    shows(22.1, 1, 22, 1);
-    shows(22.6, 1, 22, 6);
-    shows(22.89453, 1, 22, 9);
-    shows(22.96, 1, 23, 0);
-    shows(22.1, 0, 22, 0);
-    shows(22.6, 0, 22, 5);
-    shows(22.89453, 0, 23, 0);
+    shows(22.0, 10, 22, 0);
+    shows(22.1, 10, 22, 1);
+    shows(22.6, 10, 22, 6);
+    shows(22.89453, 10, 22, 9);
+    shows(22.96, 10, 23, 0);
+    shows(22.1, 2, 22, 0);
+    shows(22.6, 2, 22, 5);
+    shows(22.89453, 2, 23, 0);
+    shows(22.4, 1, 22, 0);
+    shows(22.6, 1, 23, 0);
 
     int whole, part, below;
     /* Others keep the half flag, tenths or not. */
-    split_degrees(0, C(22.6), &whole, &part, &below, 0, 1);
+    split_degrees(0, C(22.6), &whole, &part, &below, 0, 10);
     assert(whole == 22 && part == 1 && !below);
-    split_degrees(0, -C(3.5), &whole, &part, &below, 0, 1);
+    split_degrees(0, -C(3.5), &whole, &part, &below, 0, 10);
     assert(whole == -3 && part == 1 && below);
-    split_degrees(1, C(22.5), &whole, &part, &below, 1, 1);
+    split_degrees(1, C(22.5), &whole, &part, &below, 1, 10);
     assert(whole == 73 && part == 0 && !below);
 
     assert(fit_scale(0x10000, 0, 0) == 0xcccc && fit_scale(0x10000, 1, 1) == 0xcccc);

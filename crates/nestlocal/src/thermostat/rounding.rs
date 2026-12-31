@@ -6,22 +6,36 @@
 //! rather than to the tenth; a Nest Temperature Sensor sends only tenths.
 //! The choice is kept through restarts in its store, which holds "off"
 //! while rounding is off.
+//!
+//! The dial's step is here too: on a remote thermostat it is no finer than
+//! that of the device it sets.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
+
+use crate::cloud::json::{sprint, Fields};
+use crate::thermostat::commands::Step;
 
 type Watcher = Box<dyn Fn() + Send + Sync>;
 
 pub struct Rounding {
     rounded: AtomicBool,
+    /// The steps in a degree of what a remote follows: the thermostat, then
+    /// another device that cools; 0 for none.
+    followed: [AtomicU32; 2],
     store: Mutex<Option<PathBuf>>,
     watchers: Mutex<Vec<Watcher>>,
 }
 
 impl Default for Rounding {
     fn default() -> Self {
-        Rounding { rounded: AtomicBool::new(true), store: Mutex::default(), watchers: Mutex::default() }
+        Rounding {
+            rounded: AtomicBool::new(true),
+            followed: Default::default(),
+            store: Mutex::default(),
+            watchers: Mutex::default(),
+        }
     }
 }
 
@@ -29,6 +43,22 @@ impl Rounding {
     /// Whether temperatures go out as the screen shows them.
     pub fn rounded(&self) -> bool {
         self.rounded.load(Ordering::Relaxed)
+    }
+
+    /// The steps in a degree of what is followed.
+    pub fn followed(&self) -> [u32; 2] {
+        [0, 1].map(|i| self.followed[i].load(Ordering::Relaxed))
+    }
+
+    pub fn follow(&self, parts: [u32; 2]) {
+        for (kept, new) in self.followed.iter().zip(parts) {
+            kept.store(new, Ordering::Relaxed);
+        }
+    }
+
+    /// The dial's step, by the unit's device and shared buckets.
+    pub(crate) fn step(&self, dev: &Fields, shared: &Fields) -> Step {
+        step(self.rounded(), self.followed(), dev, shared)
     }
 
     /// Takes the choice kept at `path`, and keeps the next ones there.
@@ -58,6 +88,21 @@ impl Rounding {
     /// Calls f whenever the choice changes.
     pub fn on_change(&self, f: impl Fn() + Send + Sync + 'static) {
         self.watchers.lock().unwrap().push(Box::new(f));
+    }
+}
+
+/// The dial's step with the stock rounding or without, following devices of
+/// so many steps in a degree.
+pub(crate) fn step(rounded: bool, followed: [u32; 2], dev: &Fields, shared: &Fields) -> Step {
+    if sprint(dev.get("temperature_scale")) == "F" {
+        return Step::Fahrenheit;
+    }
+    let [thermostat, cooling] = followed;
+    let cools = sprint(shared.get("target_temperature_type")) == "cool";
+    match if cools && cooling != 0 { cooling } else { thermostat } {
+        1 => Step::Whole,
+        2 => Step::Half,
+        _ => Step::of(false, rounded),
     }
 }
 

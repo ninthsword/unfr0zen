@@ -114,11 +114,11 @@ impl Bridge {
             modes.push("heat_cool");
         }
         // The setpoints' step; Home Assistant takes a step in its own unit,
-        // unconverted. Its precision, also in its own unit, is that step with
-        // the stock rounding, else its finest, 0.1.
+        // unconverted. Its precision, also in its own unit, is the dial's own
+        // step with the stock rounding, else its finest, 0.1.
         let fahrenheit = sprint(dev.get("temperature_scale")) == "F";
-        let step = Step::of(fahrenheit, self.rounding.rounded() || self.sets_halves(sh)).degrees();
-        let precision = if self.rounding.rounded() { step } else { 0.1 };
+        let step = self.rounding.step(dev, sh).degrees();
+        let precision = if self.rounding.rounded() { Step::of(fahrenheit, true).degrees() } else { 0.1 };
         let mut climate = fields! {
             "state_topic" => Value::Null,
             "modes" => modes,

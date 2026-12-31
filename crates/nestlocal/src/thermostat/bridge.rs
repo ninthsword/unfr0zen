@@ -13,7 +13,8 @@ use crate::cloud::weather::Outdoor;
 use crate::logf;
 use crate::mqtt;
 use crate::thermostat::commands::{
-    AUX_LOCKOUT, COMPRESSOR_LOCKOUT, ECO_HIGH, ECO_LOW, LOCK, LOCK_HIGH, LOCK_LOW, LOCK_ON, LOCK_PIN_HASH,
+    round_setpoint, Step, AUX_LOCKOUT, COMPRESSOR_LOCKOUT, ECO_HIGH, ECO_LOW, LOCK, LOCK_HIGH, LOCK_LOW, LOCK_ON,
+    LOCK_PIN_HASH,
 };
 use crate::thermostat::naming::Naming;
 use crate::thermostat::occupancy::Occupancy;
@@ -66,6 +67,9 @@ pub struct Bridge {
     pub remote: OnceLock<Arc<crate::thermostat::remote::Remote>>,
     /// Whether temperatures go out as the screen shows them (rounding.rs).
     pub rounding: Arc<crate::thermostat::rounding::Rounding>,
+    /// The targets last settled (commands::settle): each one's field, what the
+    /// unit had and what it was shown as.
+    pub(crate) settled: Mutex<Vec<(&'static str, f64, f64)>>,
     pub(crate) mqtt: mqtt::State,
     /// Held while a command reads a bucket and writes its change, so two
     /// commands editing one bucket don't undo each other.
@@ -119,6 +123,7 @@ impl Bridge {
             calibration: Arc::default(),
             power: Arc::new(crate::system::power::Watch::default()),
             remote: OnceLock::new(),
+            settled: Mutex::default(),
             mqtt: mqtt::State::new(prefix, discovery, serial, live),
             applying: Mutex::new(()),
             schedule_alarm: OnceLock::new(),
@@ -256,10 +261,12 @@ impl Bridge {
             for (key, bucket) in [("current_temperature", sh), ("backplate_temperature", dev)] {
                 s.insert(key.into(), shown(bucket.get(key)));
             }
-            if sprint(dev.get("temperature_scale")) != "F" && !self.sets_halves(sh) {
-                for (key, field) in TARGETS {
-                    s.insert(key.into(), tenth(sh.get(field)));
-                }
+        }
+        // The buckets' are shown in the screen's own halves or °F.
+        let step = self.rounding.step(dev, sh);
+        if matches!(step, Step::Tenth | Step::Whole) {
+            for (key, field) in TARGETS {
+                s.insert(key.into(), stepped(sh.get(field), step));
             }
         }
         // The boiler's controls, each only while it can be used.
@@ -408,7 +415,8 @@ impl Bridge {
     }
 
     /// Buckets of this unit, by type: device, shared, ..., as the unit holds
-    /// them (a change it has yet to receive is left out). With
+    /// them (a change it has yet to receive is left out, but for a target
+    /// settled to what was shown). With
     /// using_wwn_boiler, shared has can_heat true, as the unit heats.
     pub fn buckets(&self) -> BTreeMap<String, Fields> {
         self.buckets_written(&BTreeMap::new())
@@ -426,6 +434,17 @@ impl Bridge {
                 (id == self.serial).then(|| {
                     let pending = o.unconfirmed.as_ref().is_some_and(|u| written.get(&o.key) == Some(&u.revision));
                     let mut value = if pending { o.value.clone() } else { o.shown().clone() };
+                    if typ == "shared" {
+                        let mut settled = self.settled.lock().unwrap();
+                        if o.unconfirmed.is_none() {
+                            settled.clear();
+                        }
+                        for (field, raw, shown) in settled.iter() {
+                            if number(value.get(*field)) == Some(*raw) {
+                                value.insert((*field).into(), num(*shown));
+                            }
+                        }
+                    }
                     if self.wwn_boiler && typ == "shared" {
                         value.insert("can_heat".into(), true.into());
                     }
@@ -530,6 +549,11 @@ pub fn shown(v: Option<&Value>) -> Value {
         return v.cloned().unwrap_or(Value::Null);
     };
     num(hundredths(c))
+}
+
+/// A setpoint (°C) in the dial's steps.
+fn stepped(v: Option<&Value>, step: Step) -> Value {
+    number(v).map_or_else(|| shown(v), |c| num(round_setpoint(c, step)))
 }
 
 /// A temperature (°C) to the tenth of a degree.
