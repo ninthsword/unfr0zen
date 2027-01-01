@@ -1984,10 +1984,9 @@ static int humidity_up(int *screen) {
 static void bind_humidity(void) {
     if (!current_humidity || access(REMOTE, F_OK))
         return;
-    uintptr_t room = current_humidity, down = room + STEP_DOWN, up = room + STEP_UP, most = room + MOST;
-    if (memcmp((void *)(base + room), stock_room, sizeof stock_room))
-        return;
-    if (memcmp((void *)(base + down), stock_step_down, sizeof stock_step_down) ||
+    uintptr_t room = current_humidity + ROOM, down = room + STEP_DOWN, up = room + STEP_UP, most = room + MOST;
+    if (memcmp((void *)(base + room), stock_room, sizeof stock_room) ||
+        memcmp((void *)(base + down), stock_step_down, sizeof stock_step_down) ||
         memcmp((void *)(base + up), stock_step_up, sizeof stock_step_up) ||
         memcmp((void *)(base + most), stock_most, sizeof stock_most)) {
         fprintf(stderr, "theme: nlclient's humidity code is not the known one: its own humidity\n");
@@ -2005,6 +2004,7 @@ static void bind_humidity(void) {
         write_code(down, down_words, STEP_WORDS);
         write_code(up, up_words, STEP_WORDS);
         write_code(most, &limit, 1);
+        current_humidity = room; /* for the themes too */
     } else
         fprintf(stderr, "theme: nlclient's humidity code cannot be written: its own humidity\n");
     code_protection(room, 2, closed);

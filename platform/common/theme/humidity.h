@@ -10,8 +10,9 @@
  * (STEP_DOWN, STEP_UP), and the most a humidifier's target may be as the
  * screen opens goes up with it (MOST).
  *
- * The places are those of the one build whose words these are, by their
- * distance from the bound current_humidity. */
+ * The places are those of the one build whose words these are. ROOM is by its
+ * distance from the bound current_humidity, another method beside it, which
+ * only the sensors' list reads; the others by theirs from ROOM. */
 #include <stdint.h>
 
 static const uint32_t stock_room[] = {0xe59000d0, 0xe5903000, 0xe593304c, 0xe12fff13};
@@ -21,6 +22,7 @@ static const uint32_t stock_step_up[] = {0xe5943010, 0xe5942008, 0xe353000b, 0x1
                                          0x13a05001, 0x03a05000, 0xe3520000};
 static const uint32_t stock_most[] = {0xe353070f /* cmp r3, #60 % */, 0xda00000a};
 #define MOST_WORD 0xe3530846 /* cmp r3, #70 % */
+#define ROOM      0x28
 #define STEP_DOWN 0xa239c
 #define STEP_UP   0xa2460
 #define STEP_DONE 0xa23e4 /* where both go on: the ring's count cleared, a click for 1 in r5 */

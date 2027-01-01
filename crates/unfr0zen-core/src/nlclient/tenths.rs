@@ -160,8 +160,30 @@ mod tests {
                 "text_code 0xbcf74",
                 "weather_code 0x13dc94",
                 "fit_code 0x13df04",
+                "current_humidity 0xad898",
             ] {
                 assert!(text.lines().any(|l| l == line), "{line}");
+            }
+            // humidity.h's places, from the method bound.
+            let header = include_str!(concat!(env!("UNFR0ZEN_ROOT"), "/platform/common/theme/humidity.h"));
+            let number = |text: &str| u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).unwrap();
+            let place = |name: &str| {
+                let (_, rest) = header.split_once(&format!("#define {name} ")).unwrap();
+                number(rest.split_whitespace().next().unwrap())
+            };
+            let elf = Elf::parse(&stock).unwrap();
+            let room = 0xad898 + place("ROOM");
+            for (name, at) in [
+                ("stock_room", room),
+                ("stock_step_down", room + place("STEP_DOWN")),
+                ("stock_step_up", room + place("STEP_UP")),
+                ("stock_most", room + place("MOST")),
+            ] {
+                let (_, rest) = header.split_once(&format!("{name}[] = {{")).unwrap();
+                let words = rest.split_once('}').unwrap().0.replace("/* cmp r3, #60 % */", "");
+                for (i, word) in words.split(',').enumerate() {
+                    assert_eq!(elf.read(at + 4 * i as u32).unwrap(), number(word), "{name} {i}");
+                }
             }
             found = true;
         }
