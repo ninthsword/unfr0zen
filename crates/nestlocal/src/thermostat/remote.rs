@@ -20,8 +20,8 @@
 //!
 //! What else Home Assistant has it stand in for comes beside that, as JSON
 //! over MQTT alone (`Devices`): a fan, a humidifier or dehumidifier on the
-//! simulated * terminal, the room's humidity, and the steps of the
-//! thermostat and of the cooling, which the dial goes by.
+//! simulated * terminal, the room's humidity, and the temperature and
+//! humidity steps the dial goes by.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -50,13 +50,15 @@ pub const STAR_FIELD: &str = "unfr0zen_remote_star";
 /// The target humidity on a remote, %: what its Humidity screen offers
 /// (platform/common/theme/humidity.h).
 pub const HUMIDITY: std::ops::RangeInclusive<f64> = 30.0..=70.0;
+pub const DEFAULT_HUMIDITY_STEP: u32 = 5;
 /// "heat cool fan humidify dehumidify", 0 or 1 each: what nlclient shows running.
 const SWITCHES: &str = "remote";
 /// The steps in a degree of the thermostat followed and of the cooling beside
-/// it, and the room's humidity in hundredths of a %, or nothing
+/// it, the humidity step in %, and the room's humidity in hundredths of a %, or nothing
 /// (platform/common/theme/theme.c).
 const PARTS: &str = "remote.parts";
 const COOLING_PARTS: &str = "remote.cooling_parts";
+const HUMIDITY_STEP: &str = "remote.humidity_step";
 const ROOM_HUMIDITY: &str = "remote.humidity";
 /// How long a status counts: Home Assistant sends it again every 5 minutes.
 const EXPIRY: Duration = Duration::from_secs(15 * 60);
@@ -131,6 +133,9 @@ pub struct Devices {
     /// The room's, %.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub humidity: Option<f64>,
+    /// The target humidity step, %.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub humidity_step: Option<f64>,
     /// The step of the thermostat itself, °C.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<f64>,
@@ -149,15 +154,32 @@ impl Devices {
         if devices.humidity.is_some_and(|h| !(0.0..=100.0).contains(&h)) {
             return Err("expected a humidity of 0-100 %".into());
         }
+        if devices.humidity_step.is_some_and(|step| !(step > 0.0 && step <= 20.0)) {
+            return Err("expected a humidity step over 0 and up to 20 %".into());
+        }
         if [devices.step, devices.cooling_step].into_iter().flatten().any(|step| !(step > 0.0 && step <= 5.0)) {
             return Err("expected a step over 0 and up to 5 °C".into());
         }
         Ok(devices)
     }
 
+    pub fn humidity_step(&self) -> Option<u32> {
+        self.humidity_step.map(humidity_step_of)
+    }
+
     /// The steps in a degree of the thermostat and of the cooling, 0 for none.
     pub fn parts(&self) -> [u32; 2] {
         [self.step, self.cooling_step].map(|step| step.map_or(0, parts))
+    }
+}
+
+/// Each supported step divides both ends of the remote's humidity range.
+fn humidity_step_of(step: f64) -> u32 {
+    match step {
+        s if s <= 1.01 => 1,
+        s if s <= 2.01 => 2,
+        s if s <= 5.01 => 5,
+        _ => 10,
     }
 }
 
@@ -413,6 +435,9 @@ fn switches(action: Action, devices: &Devices) -> String {
 }
 
 fn show(action: Action, devices: &Devices) {
+    if cfg!(test) {
+        return;
+    }
     let line = switches(action, devices);
     if let Err(e) = settings_ui::publish(SWITCHES, line.as_bytes()) {
         logf!("remote thermostat: {e}");
@@ -436,10 +461,18 @@ pub fn prepare(store: &Store, serial: &str, settings: &Path) {
 }
 
 /// The devices' files for the screen: gone with what they tell.
-fn show_devices(devices: &Devices) {
+fn device_files(devices: &Devices) -> [(&'static str, Option<String>); 4] {
     let humidity = devices.humidity.map(|h| format!("{:.0}\n", h * 100.0));
     let [followed, cooling] = devices.parts().map(|n| (n != 0).then(|| format!("{n}\n")));
-    for (name, text) in [(ROOM_HUMIDITY, humidity), (PARTS, followed), (COOLING_PARTS, cooling)] {
+    let step = devices.humidity_step().map(|n| format!("{n}\n"));
+    [(ROOM_HUMIDITY, humidity), (PARTS, followed), (COOLING_PARTS, cooling), (HUMIDITY_STEP, step)]
+}
+
+fn show_devices(devices: &Devices) {
+    if cfg!(test) {
+        return;
+    }
+    for (name, text) in device_files(devices) {
         let done = match text {
             Some(text) => settings_ui::publish(name, text.as_bytes()),
             None => match std::fs::remove_file(Path::new(settings_ui::DIR).join(name)) {
@@ -672,6 +705,23 @@ mod tests {
             let [(_, set_wires), (_, set_pins)] = equipment.wiring(Some(Star::Humidifier));
             assert_eq!(bits(&wires, named_wires).join(","), set_wires);
             assert_eq!(bits(&pins, named_pins).concat(), set_pins);
+        }
+    }
+
+    #[test]
+    fn humidity_steps_fit_the_remote_range() {
+        for (step, want) in
+            [(1.0, 1), (1.01, 1), (1.5, 2), (2.0, 2), (2.01, 2), (3.0, 5), (5.0, 5), (5.01, 5), (6.0, 10), (20.0, 10)]
+        {
+            let devices = Devices::parse(&format!(r#"{{"humidity_step":{step}}}"#)).unwrap();
+            assert_eq!(devices.humidity_step(), Some(want), "{step}");
+        }
+        for step in [0.0, -1.0, 20.1] {
+            assert!(Devices::parse(&format!(r#"{{"humidity_step":{step}}}"#)).is_err());
+        }
+        for (step, text) in [(Some(1.0), Some("1\n")), (Some(3.0), Some("5\n")), (None, None)] {
+            let files = device_files(&Devices { humidity_step: step, ..Devices::default() });
+            assert!(files.contains(&(HUMIDITY_STEP, text.map(String::from))));
         }
     }
 

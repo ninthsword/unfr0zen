@@ -1110,12 +1110,14 @@ static int tenths(void) {
 }
 /* What nestlocal's remote thermostat (thermostat/remote.rs) keeps for the
  * screen: the steps in a degree, 1, 2 or 10, of the thermostat followed and of
- * the cooling beside it, and the room's humidity, in hundredths of a %. The first number of `path`, or -1,
+ * the cooling beside it, the target humidity step in %, and the room's
+ * humidity in hundredths of a %. The first number of `path`, or -1,
  * read at most once a second. */
-#define REMOTE          "/var/run/unfr0zen/remote"
-#define REMOTE_PARTS    "/var/run/unfr0zen/remote.parts"
-#define REMOTE_COOLING  "/var/run/unfr0zen/remote.cooling_parts"
-#define REMOTE_HUMIDITY "/var/run/unfr0zen/remote.humidity"
+#define REMOTE               "/var/run/unfr0zen/remote"
+#define REMOTE_PARTS         "/var/run/unfr0zen/remote.parts"
+#define REMOTE_COOLING       "/var/run/unfr0zen/remote.cooling_parts"
+#define REMOTE_HUMIDITY      "/var/run/unfr0zen/remote.humidity"
+#define REMOTE_HUMIDITY_STEP "/var/run/unfr0zen/remote.humidity_step"
 struct kept_number {
     const char *path;
     long long read_at;
@@ -1973,36 +1975,48 @@ static int room_humidity(void *globals) {
     void *source = *(void **)((char *)globals + 0xd0);
     return (*(int (***)(void *))source)[0x4c / 4](source);
 }
+static int humidity_step_now(void) {
+    static struct kept_number step = {.path = REMOTE_HUMIDITY_STEP};
+    return humidity_normalize_step(kept_number(&step));
+}
+static int humidity_snap(int raw) {
+    return humidity_snap_value(raw, humidity_step_now());
+}
 static int humidity_down(int *screen) {
-    return humidity_step(screen, -1);
+    return humidity_step(screen, -1, humidity_step_now());
 }
 static int humidity_up(int *screen) {
-    return humidity_step(screen, 1);
+    return humidity_step(screen, 1, humidity_step_now());
 }
 /* A remote's humidity (humidity.h), all its places or none. Its nestlocal
  * writes REMOTE before nlclient starts; any other unit keeps its own. */
 static void bind_humidity(void) {
     if (!current_humidity || access(REMOTE, F_OK))
         return;
-    uintptr_t room = current_humidity + ROOM, down = room + STEP_DOWN, up = room + STEP_UP, most = room + MOST;
+    uintptr_t room = current_humidity + ROOM, down = room + STEP_DOWN, up = room + STEP_UP;
+    uintptr_t snap = room + SNAP, most = room + MOST;
     if (memcmp((void *)(base + room), stock_room, sizeof stock_room) ||
         memcmp((void *)(base + down), stock_step_down, sizeof stock_step_down) ||
         memcmp((void *)(base + up), stock_step_up, sizeof stock_step_up) ||
+        memcmp((void *)(base + snap), stock_snap, sizeof stock_snap) ||
         memcmp((void *)(base + most), stock_most, sizeof stock_most)) {
         fprintf(stderr, "theme: nlclient's humidity code is not the known one: its own humidity\n");
         return;
     }
     const uint32_t jump[] = {0xe51ff004 /* ldr pc, [pc, #-4] */, (uint32_t)(uintptr_t)room_humidity};
     const uint32_t limit = MOST_WORD;
-    uint32_t down_words[STEP_WORDS], up_words[STEP_WORDS];
+    uint32_t down_words[STEP_WORDS], up_words[STEP_WORDS], load[SNAP_WORDS];
+    snap_words(load, (uint32_t)(uintptr_t)humidity_snap);
     step_words(down_words, down, (uint32_t)(uintptr_t)humidity_down, room + STEP_DONE);
     step_words(up_words, up, (uint32_t)(uintptr_t)humidity_up, room + STEP_DONE);
     const int open = PROT_READ | PROT_WRITE | PROT_EXEC, closed = PROT_READ | PROT_EXEC;
     if (code_protection(room, 2, open) && code_protection(down, STEP_WORDS, open) &&
-        code_protection(up, STEP_WORDS, open) && code_protection(most, 1, open)) {
+        code_protection(up, STEP_WORDS, open) && code_protection(snap, SNAP_WORDS, open) &&
+        code_protection(most, 1, open)) {
         write_code(room, jump, 2);
         write_code(down, down_words, STEP_WORDS);
         write_code(up, up_words, STEP_WORDS);
+        write_code(snap, load, SNAP_WORDS);
         write_code(most, &limit, 1);
         current_humidity = room; /* for the themes too */
     } else
@@ -2010,6 +2024,7 @@ static void bind_humidity(void) {
     code_protection(room, 2, closed);
     code_protection(down, STEP_WORDS, closed);
     code_protection(up, STEP_WORDS, closed);
+    code_protection(snap, SNAP_WORDS, closed);
     code_protection(most, 1, closed);
 }
 /* Every binding, from BINDINGS; false (and nothing hooked) for any missing but

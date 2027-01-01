@@ -703,6 +703,7 @@ impl Bridge {
         if let Some(remote) = self.remote.get() {
             use crate::thermostat::remote::{COMMAND, DEVICES, STATUSES};
             shown.insert(COMMAND.into(), STATUSES[remote.status()].0.into());
+            shown.insert("target_humidity_step".into(), self.target_humidity_step().into());
             shown.insert(DEVICES.into(), serde_json::to_value(remote.devices()).unwrap_or_default());
             // What nlclient has found on the simulated * terminal.
             let found = [("has_humidifier", "humidifier"), ("has_dehumidifier", "dehumidifier")];

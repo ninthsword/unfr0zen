@@ -256,6 +256,14 @@ impl Bridge {
         remote.expire_devices()
     }
 
+    pub(crate) fn target_humidity_step(&self) -> u32 {
+        self.remote
+            .get()
+            .and_then(|r| r.devices())
+            .and_then(|d| d.humidity_step())
+            .unwrap_or(crate::thermostat::remote::DEFAULT_HUMIDITY_STEP)
+    }
+
     /// The target humidities taken, %.
     pub(crate) fn target_humidity(&self) -> std::ops::RangeInclusive<f64> {
         if self.remote.get().is_some() {
@@ -1235,6 +1243,20 @@ mod tests {
             ("time_zone", "../UTC"),
         ] {
             assert!(b.fields(name, arg).is_err(), "{name} {arg} accepted");
+        }
+    }
+
+    #[test]
+    fn humidity_step_defaults_to_five_without_current_devices() {
+        let b = test_bridge();
+        assert_eq!(b.target_humidity_step(), 5);
+        let _ = b.remote.set(Default::default());
+        b.apply("mqtt", "remote_devices", r#"{"humidity_step":1}"#).unwrap();
+        assert_eq!(b.target_humidity_step(), 1);
+        let remote = b.remote.get().unwrap();
+        remote.age_devices();
+        if remote.devices_are_old() {
+            assert_eq!(b.target_humidity_step(), 5);
         }
     }
 

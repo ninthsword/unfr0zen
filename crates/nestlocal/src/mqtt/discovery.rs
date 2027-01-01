@@ -559,7 +559,7 @@ impl Bridge {
                 "Target humidity",
                 *humidity.start(),
                 *humidity.end(),
-                5.0,
+                f64::from(self.target_humidity_step()),
                 "%",
                 "",
             );

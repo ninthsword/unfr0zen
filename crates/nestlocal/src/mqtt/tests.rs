@@ -119,6 +119,35 @@ fn discovery_follows_the_equipment() {
 }
 
 #[test]
+fn remote_humidity_step_is_shown_and_announced() {
+    let b = test_bridge();
+    let dev = fields! {"has_humidifier" => true};
+    let sh = Fields::new();
+    assert!(!b.shown(&dev, &sh).contains_key("target_humidity_step"));
+    let _ = b.remote.set(Default::default());
+    let check = |step: u32| {
+        assert_eq!(b.shown(&dev, &sh)["target_humidity_step"], json!(step));
+        b.announce(&dev, &sh);
+        let configs = b.mqtt.announced.lock().unwrap();
+        let config: Value =
+            serde_json::from_str(&configs.as_ref().unwrap()["homeassistant/number/nestlocal_s/target_humidity/config"])
+                .unwrap();
+        assert_eq!(config["step"], json!(step));
+    };
+    check(5);
+    for (devices, step) in [
+        (r#"{"humidity_step":1}"#, 1),
+        (r#"{"humidity_step":5}"#, 5),
+        ("{}", 5),
+        (r#"{"humidity_step":1}"#, 1),
+        ("{}", 5),
+    ] {
+        b.apply("mqtt", "remote_devices", devices).unwrap();
+        check(step);
+    }
+}
+
+#[test]
 fn the_front_sensors_are_announced_and_shown() {
     // As a gen 3: firmware that reports tenths of lux, and no proximity sensor.
     let b = test_bridge();

@@ -177,6 +177,7 @@ mod tests {
                 ("stock_room", room),
                 ("stock_step_down", room + place("STEP_DOWN")),
                 ("stock_step_up", room + place("STEP_UP")),
+                ("stock_snap", room + place("SNAP")),
                 ("stock_most", room + place("MOST")),
             ] {
                 let (_, rest) = header.split_once(&format!("{name}[] = {{")).unwrap();
