@@ -5,8 +5,12 @@ use std::path::Path;
 pub const DIR: &str = "/var/run/unfr0zen";
 
 pub fn publish(name: &str, data: &[u8]) -> std::io::Result<()> {
-    let path = Path::new(DIR).join(name);
-    let temporary = Path::new(DIR).join(format!("{name}.partial"));
+    publish_in(Path::new(DIR), name, data)
+}
+
+pub(crate) fn publish_in(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
+    let path = dir.join(name);
+    let temporary = dir.join(format!("{name}.partial"));
     // nlclient renders this on the physical display; pairing credentials
     // and commands remain accessible only to root.
     use std::io::Write;
@@ -52,15 +56,19 @@ pub fn take_schedule_request() -> Option<(String, String)> {
 }
 
 fn take_schedule_request_in(dir: &Path) -> Option<(String, String)> {
-    let taken = dir.join("schedule.taken");
-    std::fs::rename(dir.join("schedule.request"), &taken).ok()?;
+    parse_schedule_request(&claim_in(dir, "schedule.request")?)
+}
+
+pub(crate) fn claim_in(dir: &Path, name: &str) -> Option<String> {
+    let path = dir.join(name);
+    let taken = path.with_extension("taken");
+    std::fs::rename(path, &taken).ok()?;
     let request = (|| {
         let age = std::fs::metadata(&taken).ok()?.modified().ok()?.elapsed().ok()?;
         if age > std::time::Duration::from_secs(10) {
             return None;
         }
-        let text = std::fs::read_to_string(&taken).ok()?;
-        parse_schedule_request(&text)
+        std::fs::read_to_string(&taken).ok()
     })();
     let _ = std::fs::remove_file(taken);
     request
@@ -93,6 +101,9 @@ pub fn init(matter: bool, zigbee: bool, doom: bool, theme: bool) -> std::io::Res
         "zigbee.request",
         "doom.request",
         "theme.request",
+        "room.request",
+        "room.request.tmp",
+        "room.taken",
         "schedule.request",
         "schedule.request.tmp",
         "schedule.taken",
@@ -214,7 +225,8 @@ fn encode_matter_codes(
 
 /// Calls `f` with the text of the file `name` nlclient writes in DIR (none
 /// while there is none): at once, whenever a file there is written or
-/// renamed into place, and at least every `poll`, on a thread of its own.
+/// renamed into place, and at least every poll interval on a thread of its own.
+/// Duration::MAX waits indefinitely while inotify is available.
 pub fn follow(name: &str, poll: std::time::Duration, f: impl FnMut(Option<&str>) + Send + 'static) {
     follow_in(Path::new(DIR), name, poll, f);
 }
@@ -226,6 +238,11 @@ fn follow_in(dir: &Path, name: &str, poll: std::time::Duration, mut f: impl FnMu
         loop {
             // Watched before it is read: a write in between ends the wait.
             writes.watch(&dir);
+            #[cfg(target_os = "linux")]
+            if poll == std::time::Duration::MAX && !writes.watching {
+                crate::logf!("settings UI: cannot watch {}", path.display());
+                return;
+            }
             f(std::fs::read_to_string(&path).ok().as_deref());
             writes.wait(poll);
         }
@@ -275,8 +292,9 @@ impl Writes {
             _ => return std::thread::sleep(poll),
         };
         let mut ready = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let timeout = if poll == std::time::Duration::MAX { -1 } else { poll.as_millis().min(i32::MAX as u128) as i32 };
         // SAFETY: ready is one pollfd, valid for the call.
-        unsafe { libc::poll(&mut ready, 1, poll.as_millis().min(i32::MAX as u128) as i32) };
+        unsafe { libc::poll(&mut ready, 1, timeout) };
         let mut events = [0u8; 4096];
         // SAFETY: events is writable for its length; fd does not block.
         while unsafe { libc::read(fd, events.as_mut_ptr().cast(), events.len()) } > 0 {}
@@ -467,10 +485,10 @@ mod tests {
         use std::time::Duration;
         let dir = tempfile::tempdir().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        follow_in(dir.path(), "screen.state", Duration::from_secs(60), move |text| {
+        follow_in(dir.path(), "screen.state", Duration::MAX, move |text| {
             let _ = tx.send(text.map(str::to_owned));
         });
-        let next = || rx.recv_timeout(Duration::from_secs(2)).expect("read within 2 s, not at the 60 s poll");
+        let next = || rx.recv_timeout(Duration::from_secs(2)).expect("read within 2 s without polling");
         assert_eq!(next(), None, "no file yet");
         std::fs::write(dir.path().join("screen.state"), "auto").unwrap();
         assert_eq!(next().as_deref(), Some("auto"), "written in place");

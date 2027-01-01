@@ -272,17 +272,19 @@ int main(void) {
     matter_refresh_test();
     /* Each entry's screen name opens its page; Legal Info's is UNFR0ZEN's,
      * and stock screens keep their own. */
+    assert(custom_screen_section(0) == SECTION_ROOMS);
     unsigned int sections = 0;
     for (unsigned int i = 0; i < CUSTOM_SCREENS; i++) {
         enum custom_page want = custom_screen_section(i) == SECTION_ZIGBEE   ? CUSTOM_ZIGBEE
                                 : custom_screen_section(i) == SECTION_MATTER ? CUSTOM_MATTER
                                 : custom_screen_section(i) == SECTION_THEMES ? CUSTOM_THEMES
+                                : custom_screen_section(i) == SECTION_ROOMS  ? CUSTOM_ROOMS
                                 : custom_screen_section(i) == SECTION_DOOM   ? CUSTOM_DOOM
                                                                              : CUSTOM_SCHEDULE_HOME;
         assert(custom_root(custom_screen_name(i)) == want && !(sections & custom_screen_section(i)));
         sections |= custom_screen_section(i);
     }
-    assert(sections == 31);
+    assert(sections == 63);
     assert(custom_root("account") == CUSTOM_HOME && custom_root("templock") == CUSTOM_HOME);
     assert(custom_root("legalinfo") == CUSTOM_HOME && custom_root("appsetup") == CUSTOM_HOME);
     /* UNFR0ZEN: Done leaves; Back has no page to go to. */
@@ -340,6 +342,17 @@ int main(void) {
     assert(f.action_failed && f.page == CUSTOM_DOOM);
     fail = 0;
     assert(custom_choose(&f, 1, request, 0) == 2 && !f.action_failed);
+    f = (struct custom_flow){.page = CUSTOM_ROOMS, .root = CUSTOM_ROOMS};
+    last = -1;
+    assert(custom_choose(&f, 0, request, 0) == CHOOSE_EXIT && last == -1);
+    f.room_count = 16;
+    assert(custom_choose(&f, 17, request, 0) == CHOOSE_STAY && last == -1);
+    assert(custom_choose(&f, 16, request, 0) == CHOOSE_EXIT && last == -1);
+    fail = 1;
+    assert(custom_choose(&f, 0, request, 0) == CHOOSE_STAY && last == REQUEST_ROOM && f.action_failed);
+    assert(custom_choose(&f, 16, request, 0) == CHOOSE_EXIT && last == REQUEST_ROOM && !f.action_failed);
+    fail = 0;
+    assert(custom_choose(&f, 15, request, 0) == CHOOSE_EXIT && last == REQUEST_ROOM + 15 && !f.action_failed);
     /* Themes: a choice asks for it and leaves, as Back does; a failed one stays. */
     f = (struct custom_flow){.page = CUSTOM_THEMES, .root = CUSTOM_THEMES, .theme_count = 4};
     for (int choice = 0; choice < f.theme_count; choice++) {

@@ -57,7 +57,7 @@ pub const GLYPH: &str = "nestlabs/share/images/G_unfr0zen_glyph_80px.png";
 pub const GLYPH_BYTES: &[u8] =
     include_bytes!(concat!(env!("UNFR0ZEN_ROOT"), "/platform/common/nlclient/assets/unfr0zen-glyph.png"));
 /// The other settings entries' menu glyphs, for every section.
-pub const SECTION_GLYPHS: [(&str, &[u8]); 5] = [
+pub const SECTION_GLYPHS: [(&str, &[u8]); 6] = [
     (
         "nestlabs/share/images/G_unfr0zen_schedule_80px.png",
         include_bytes!(concat!(env!("UNFR0ZEN_ROOT"), "/platform/common/nlclient/assets/schedule-glyph.png")),
@@ -71,6 +71,10 @@ pub const SECTION_GLYPHS: [(&str, &[u8]); 5] = [
         include_bytes!(concat!(env!("UNFR0ZEN_ROOT"), "/platform/common/nlclient/assets/matter-glyph.png")),
     ),
     (
+        "nestlabs/share/images/G_unfr0zen_rooms_80px.png",
+        include_bytes!(concat!(env!("UNFR0ZEN_ROOT"), "/platform/common/nlclient/assets/rooms-glyph.png")),
+    ),
+    (
         "nestlabs/share/images/G_unfr0zen_themes_80px.png",
         include_bytes!(concat!(env!("UNFR0ZEN_ROOT"), "/platform/common/nlclient/assets/themes-glyph.png")),
     ),
@@ -82,7 +86,7 @@ pub const SECTION_GLYPHS: [(&str, &[u8]); 5] = [
 
 /// The gen E's menu glyphs, the entry's and every section's: 52 px and
 /// opaque, as its own menu draws them.
-pub const GEN_E_GLYPHS: [(&str, &[u8]); 6] = [
+pub const GEN_E_GLYPHS: [(&str, &[u8]); 7] = [
     (
         "nestlabs/share/images/G_unfr0zen_glyph_52px.png",
         include_bytes!(concat!(env!("UNFR0ZEN_ROOT"), "/platform/common/nlclient/assets/gen-e/unfr0zen-glyph.png")),
@@ -98,6 +102,10 @@ pub const GEN_E_GLYPHS: [(&str, &[u8]); 6] = [
     (
         "nestlabs/share/images/G_unfr0zen_matter_52px.png",
         include_bytes!(concat!(env!("UNFR0ZEN_ROOT"), "/platform/common/nlclient/assets/gen-e/matter-glyph.png")),
+    ),
+    (
+        "nestlabs/share/images/G_unfr0zen_rooms_52px.png",
+        include_bytes!(concat!(env!("UNFR0ZEN_ROOT"), "/platform/common/nlclient/assets/gen-e/rooms-glyph.png")),
     ),
     (
         "nestlabs/share/images/G_unfr0zen_themes_52px.png",

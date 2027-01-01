@@ -448,6 +448,7 @@ fn show(action: Action, devices: &Devices) {
 /// status. With nlclient running (nestlocal restarted alone) `keep` changes
 /// its config, as nlclient would not read it.
 pub fn prepare(store: &Store, serial: &str, settings: &Path) {
+    clear_rooms();
     if stopped() {
         if let Err(e) =
             wanted(store, serial).and_then(|(equipment, star, text)| write(equipment, star, &text, settings))
@@ -486,6 +487,96 @@ fn show_devices(devices: &Devices) {
     }
 }
 
+pub const ROOMS: &str = "remote_rooms";
+pub const ROOM_PICK: &str = "remote_room_pick";
+// custom_screen.c's ROOM_ID_SIZE includes one more byte for the terminator.
+const ROOM_ID_MAX: usize = 128;
+const ROOM_LABEL_MAX: usize = 64;
+const ROOM_SUBTITLE_MAX: usize = 32;
+const MAX_ROOMS: usize = 16;
+const ROOMS_CATALOG: &str = "rooms.catalog";
+const ROOMS_STATUS: &str = "rooms.status";
+const ROOMS_SUBTITLE: &str = "rooms.subtitle";
+const ROOM_REQUEST: &str = "room.request";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomEntry {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subtitle: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RemoteRooms {
+    pub active: String,
+    pub subtitle: String,
+    pub rooms: Vec<RoomEntry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RoomPick {
+    pub id: String,
+    pub seq: u64,
+}
+
+#[derive(Default)]
+struct RoomsState {
+    rooms: RemoteRooms,
+    pick: Option<RoomPick>,
+    last_seq: u64,
+}
+
+impl RemoteRooms {
+    pub fn parse(arg: &str) -> Result<Self, String> {
+        if !arg.trim_start().starts_with('{') {
+            return Err("expected a remote_rooms object".into());
+        }
+        let rooms: Self = serde_json::from_str(arg).map_err(|e| e.to_string())?;
+        let valid = |text: &str, max| text.len() <= max && !text.chars().any(char::is_control);
+        if rooms.rooms.len() > MAX_ROOMS || !valid(&rooms.subtitle, ROOM_SUBTITLE_MAX) {
+            return Err("invalid room count or subtitle".into());
+        }
+        for (i, room) in rooms.rooms.iter().enumerate() {
+            if room.id.is_empty()
+                || room.id.len() > ROOM_ID_MAX
+                || room.id.trim() != room.id
+                || !room.id.bytes().all(|b| (b' '..=b'~').contains(&b))
+                || rooms.rooms[..i].iter().any(|r| r.id == room.id)
+            {
+                return Err("invalid or duplicate room id".into());
+            }
+            if room.label.is_empty() || !valid(&room.label, ROOM_LABEL_MAX) || !valid(&room.subtitle, ROOM_SUBTITLE_MAX)
+            {
+                return Err("invalid room label or subtitle".into());
+            }
+        }
+        if !rooms.active.is_empty() && !rooms.rooms.iter().any(|r| r.id == rooms.active) {
+            return Err("unknown active room".into());
+        }
+        Ok(rooms)
+    }
+
+    fn publish_status(&self, dir: &Path) {
+        publish_room(dir, ROOMS_STATUS, &self.active);
+        publish_room(dir, ROOMS_SUBTITLE, &self.subtitle);
+    }
+}
+
+fn publish_room(dir: &Path, name: &str, text: &str) {
+    if let Err(e) = settings_ui::publish_in(dir, name, text.as_bytes()) {
+        logf!("remote: {name}: {e}");
+    }
+}
+
+pub fn clear_rooms() {
+    for name in [ROOMS_CATALOG, ROOMS_STATUS, ROOMS_SUBTITLE, ROOM_REQUEST, "room.request.tmp"] {
+        let _ = std::fs::remove_file(Path::new(settings_ui::DIR).join(name));
+    }
+}
+
 type Watcher = Box<dyn Fn() + Send + Sync>;
 
 /// The other thermostat's status as last sent, and who is told when it changes.
@@ -495,10 +586,73 @@ pub struct Remote {
     status: Mutex<Option<(usize, Duration)>>,
     /// The devices beside it, and when they came.
     devices: Mutex<Option<(Devices, Duration)>>,
+    rooms_state: Mutex<RoomsState>,
     watchers: Mutex<Vec<Watcher>>,
 }
 
 impl Remote {
+    /// Snapshot both fields together so a pick cannot race MQTT serialization.
+    pub fn room_snapshot(&self) -> (RemoteRooms, Option<RoomPick>) {
+        let state = self.rooms_state.lock().unwrap();
+        (state.rooms.clone(), state.pick.clone())
+    }
+
+    pub fn set_rooms(&self, rooms: RemoteRooms) -> bool {
+        self.set_rooms_in(Path::new(settings_ui::DIR), rooms)
+    }
+
+    fn set_rooms_in(&self, dir: &Path, mut rooms: RemoteRooms) -> bool {
+        use std::fmt::Write;
+        let mut catalog = String::new();
+        for room in &rooms.rooms {
+            writeln!(catalog, "{}\t{}", room.id, room.label).unwrap();
+            if rooms.subtitle.is_empty() && room.id == rooms.active {
+                rooms.subtitle.clone_from(&room.subtitle);
+            }
+        }
+        let mut state = self.rooms_state.lock().unwrap();
+        let cleared = state.pick.as_ref().is_some_and(|p| rooms.rooms.is_empty() || p.id == rooms.active);
+        if cleared {
+            state.pick = None;
+        }
+        let changed = cleared || state.rooms != rooms;
+        state.rooms = rooms;
+        publish_room(dir, ROOMS_CATALOG, &catalog);
+        state.rooms.publish_status(dir);
+        drop(state);
+        if changed {
+            self.changed();
+        }
+        changed
+    }
+
+    pub fn watch_room_requests(self: Arc<Self>) {
+        settings_ui::follow(ROOM_REQUEST, Duration::MAX, move |text| {
+            if text.is_some() {
+                self.take_room_request_in(Path::new(settings_ui::DIR));
+            }
+        });
+    }
+
+    fn take_room_request_in(&self, dir: &Path) -> bool {
+        let Some(text) = settings_ui::claim_in(dir, ROOM_REQUEST) else { return false };
+        let id = text.trim_end_matches(['\r', '\n']);
+        let mut state = self.rooms_state.lock().unwrap();
+        let Some(room) = state.rooms.rooms.iter().find(|r| r.id == id) else { return false };
+        let subtitle = room.subtitle.clone();
+        let now_ms = chrono::Utc::now().timestamp_millis().max(1) as u64;
+        let seq = state.last_seq.saturating_add(1).max(now_ms);
+        state.last_seq = seq;
+        state.rooms.active = id.into();
+        state.rooms.subtitle = subtitle;
+        state.pick = Some(RoomPick { id: id.into(), seq });
+        state.rooms.publish_status(dir);
+        drop(state);
+        logf!("remote: room picked {id} (seq {seq})");
+        self.changed();
+        true
+    }
+
     /// Calls f whenever the status changes.
     pub fn on_change(&self, f: impl Fn() + Send + Sync + 'static) {
         self.watchers.lock().unwrap().push(Box::new(f));
@@ -655,6 +809,103 @@ pub async fn keep(bridge: Arc<Bridge>, remote: Arc<Remote>, settings: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rooms_reject_ambiguous_or_oversized_catalogs() {
+        use serde_json::json;
+        for bad in [
+            "[]",
+            r#"{"other":0}"#,
+            r#"{"active":"x"}"#,
+            r#"{"rooms":[{"id":"x","label":"X","other":0}]}"#,
+            r#"{"rooms":[{"id":"x","label":"X"},{"id":"x","label":"Y"}]}"#,
+        ] {
+            assert!(RemoteRooms::parse(bad).is_err(), "{bad}");
+        }
+        let valid = |id: &str, label: &str, subtitle: &str| {
+            RemoteRooms::parse(&json!({"rooms":[{"id":id,"label":label,"subtitle":subtitle}]}).to_string()).is_ok()
+        };
+        for id in ["", " x", "x ", "x\t", "x\n", "x\0", "é", "\u{7f}", &"x".repeat(129)] {
+            assert!(!valid(id, "X", ""));
+        }
+        assert!(!valid("x", "", ""));
+        assert!(valid("a b", &"é".repeat(32), &"°".repeat(16)));
+        assert!(!valid("x", &"é".repeat(33), ""));
+        for bad in ["x\t", "\r", "\n", "\0", "\u{85}", &"°".repeat(17)] {
+            assert!(!valid("x", "X", bad));
+            assert_eq!(valid("x", bad, ""), bad.len() > ROOM_SUBTITLE_MAX);
+            assert!(RemoteRooms::parse(&json!({"subtitle":bad}).to_string()).is_err());
+        }
+        let mut rooms = Vec::new();
+        for i in 0..=MAX_ROOMS {
+            rooms.push(json!({"id":i.to_string(),"label":"X"}));
+            assert_eq!(RemoteRooms::parse(&json!({"rooms":rooms}).to_string()).is_ok(), i < MAX_ROOMS);
+        }
+    }
+
+    #[test]
+    fn room_picks_are_claimed_once_and_acknowledged_by_active_id() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let remote = Arc::new(Remote::default());
+        let weak = Arc::downgrade(&remote);
+        let (tx, rx) = std::sync::mpsc::channel();
+        remote.on_change(move || tx.send(weak.upgrade().unwrap().room_snapshot()).unwrap());
+        let id = "a".repeat(128);
+        let rooms = RemoteRooms::parse(
+            &serde_json::json!({"active":id,"rooms":[
+                {"id":id,"label":"Séjour 20°","subtitle":"Warm"},{"id":"b","label":"Bedroom"}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let read = |file| fs::read_to_string(dir.join(file)).unwrap();
+        assert!(remote.set_rooms_in(dir, rooms.clone()));
+        assert!(!remote.set_rooms_in(dir, rooms.clone()));
+        assert_eq!(rx.try_recv().unwrap().0.subtitle, "Warm");
+        assert_eq!(read(ROOMS_CATALOG), format!("{id}\tSéjour 20°\nb\tBedroom\n"));
+        assert_eq!(read(ROOMS_STATUS), id);
+        assert_eq!(read(ROOMS_SUBTITLE), "Warm");
+        let path = dir.join(ROOM_REQUEST);
+        for invalid in ["unknown", "b ", " b"] {
+            fs::write(&path, invalid).unwrap();
+            assert!(!remote.take_room_request_in(dir));
+            assert!(!path.exists());
+        }
+        fs::write(&path, "b").unwrap();
+        fs::File::open(&path).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(11)).unwrap();
+        assert!(!remote.take_room_request_in(dir));
+        assert!(!path.exists());
+        assert!(rx.try_recv().is_err());
+        let mut last = 0;
+        for chosen in [id.as_str(), "b", "b"] {
+            fs::write(&path, format!("{chosen}\r\n")).unwrap();
+            assert!(remote.take_room_request_in(dir));
+            assert!(!remote.take_room_request_in(dir));
+            let (current, pick) = rx.try_recv().unwrap();
+            let pick = pick.unwrap();
+            assert_eq!(pick.id, chosen);
+            assert_eq!(current.active, chosen);
+            assert_eq!(read(ROOMS_STATUS), chosen);
+            assert_eq!(read(ROOMS_SUBTITLE), if chosen == "b" { "" } else { "Warm" });
+            assert!(pick.seq > last);
+            last = pick.seq;
+        }
+        let mut ack = rooms.clone();
+        ack.active = "b".into();
+        assert!(remote.set_rooms_in(dir, ack));
+        assert!(rx.try_recv().unwrap().1.is_none());
+        fs::write(&path, "b").unwrap();
+        assert!(remote.take_room_request_in(dir));
+        let override_rooms = RemoteRooms { subtitle: "Override".into(), ..rooms };
+        assert!(remote.set_rooms_in(dir, override_rooms));
+        assert_eq!(read(ROOMS_SUBTITLE), "Override");
+        assert!(remote.room_snapshot().1.is_some());
+        assert!(remote.set_rooms_in(dir, RemoteRooms::default()));
+        assert!(remote.room_snapshot().1.is_none());
+        assert_eq!(read(ROOMS_CATALOG), "");
+    }
 
     const STOCK: &str = r#"<a key="backplatesimulationrun" value="0"/>
 <a key="backplatesimulatetempandhum" value="0"/>

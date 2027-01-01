@@ -427,7 +427,9 @@ fn every_build_shows_the_same_menu_and_replaces_only_legal_info() {
             "{}: no remote",
             path.display()
         );
-        let remote = nlclient::builder::build_remote(&stock, &object, &[]).unwrap();
+        let rooms = if nlclient::legacy_abi(&stock) { &[][..] } else { &[Section::Rooms][..] };
+        let remote = nlclient::builder::build_remote(&stock, &object, rooms).unwrap();
+        assert_eq!(remote.manifest["settings_menu"]["insertion"]["sections"], if rooms.is_empty() { 0 } else { 32 });
         nlclient::remote::check(&stock, &remote.output).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let names = |menu: &Value| {
             menu["names"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_owned()).collect::<Vec<_>>()

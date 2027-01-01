@@ -370,6 +370,17 @@ copy on the data volume, about every two minutes, and puts it back as the unit
 starts (`crates/nestlocal/src/nlclient/settle.rs`), so an update, a restart and
 a short power cut are covered alike, where the unit keeps the time over them.
 
+## Remote room selection
+
+On a remote thermostat, ROOMS follows Temperature in Settings. The 5.6-7
+menu has too few slots and omits it. Home Assistant supplies the choices
+over MQTT with `set/remote_rooms`. Under `/var/run/unfr0zen`, nestlocal
+writes `rooms.catalog` (one `id<TAB>label` per line), the selected ID in
+`rooms.status` and the menu subtitle in `rooms.subtitle`. The screen
+renames the chosen ID into `room.request` and returns to Settings.
+Home Assistant acknowledges `remote_room_pick` by sending the catalog
+again with that ID active.
+
 ## The dial's theme
 
 With customizable themes installed, nestlocal's options carry

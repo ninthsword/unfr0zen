@@ -413,6 +413,7 @@ async fn run(config: flags::Config) {
         calibration::watch(bridge.calibration.clone(), std::path::Path::new(&config.state));
         power::watch(bridge.power.clone());
         if config.remote {
+            remote::clear_rooms();
             let remote = Arc::new(remote::Remote::default());
             let _ = bridge.remote.set(remote.clone());
             tokio::spawn(remote::keep(bridge.clone(), remote, config.settings.clone().into()));
@@ -462,6 +463,9 @@ async fn run(config: flags::Config) {
     }
     if let Some(bridge) = &bridge {
         bridge.start_schedule_control();
+        if let Some(remote) = bridge.remote.get() {
+            remote.clone().watch_room_requests();
+        }
     }
     if matches!(device::current().name, "diamond3" | "onyx") {
         scratch::check();

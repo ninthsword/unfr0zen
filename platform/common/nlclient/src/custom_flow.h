@@ -13,6 +13,7 @@ enum custom_page {
     CUSTOM_MATTER_CONFIRM,
     CUSTOM_DOOM,
     CUSTOM_THEMES,
+    CUSTOM_ROOMS,
     CUSTOM_SCHEDULE,
     CUSTOM_HOLD,
     CUSTOM_HOLD_DURATION,
@@ -43,29 +44,33 @@ enum {
     SECTION_THEMES = 4,
     SECTION_DOOM = 8,
     SECTION_SCHEDULE = 16,
+    SECTION_ROOMS = 32,
 };
-#define CUSTOM_SCREENS 5
+#define CUSTOM_SCREENS 6
 /* The `i`th own screen's section bit and name. A function rather than a
  * table: the payload has no data relocations. */
 static inline unsigned int custom_screen_section(unsigned int i) {
-    return i == 0   ? SECTION_ZIGBEE
-           : i == 1 ? SECTION_MATTER
-           : i == 2 ? SECTION_THEMES
-           : i == 3 ? SECTION_SCHEDULE
+    return i == 0   ? SECTION_ROOMS
+           : i == 1 ? SECTION_ZIGBEE
+           : i == 2 ? SECTION_MATTER
+           : i == 3 ? SECTION_THEMES
+           : i == 4 ? SECTION_SCHEDULE
                     : SECTION_DOOM;
 }
 static inline const char *custom_screen_name(unsigned int i) {
-    return i == 0   ? "unfr0zenzigbee"
-           : i == 1 ? "unfr0zenmatter"
-           : i == 2 ? "unfr0zenthemes"
-           : i == 3 ? "unfr0zenschedule"
+    return i == 0   ? "unfr0zenrooms"
+           : i == 1 ? "unfr0zenzigbee"
+           : i == 2 ? "unfr0zenmatter"
+           : i == 3 ? "unfr0zenthemes"
+           : i == 4 ? "unfr0zenschedule"
                     : "unfr0zendoom";
 }
 
 /* The page an entry opens on, by its screen's name: the UNFR0ZEN page (the
  * icon and version) in Legal Info's place. */
 static inline enum custom_page custom_root(const char *name) {
-    return custom_same(name, "unfr0zenzigbee")     ? CUSTOM_ZIGBEE
+    return custom_same(name, "unfr0zenrooms")      ? CUSTOM_ROOMS
+           : custom_same(name, "unfr0zenzigbee")     ? CUSTOM_ZIGBEE
            : custom_same(name, "unfr0zenmatter")   ? CUSTOM_MATTER
            : custom_same(name, "unfr0zenthemes")   ? CUSTOM_THEMES
            : custom_same(name, "unfr0zendoom")     ? CUSTOM_DOOM
@@ -74,13 +79,13 @@ static inline enum custom_page custom_root(const char *name) {
 }
 
 /* What the screen asks nestlocal for: Matter's pairing or its cancelling,
- * Zigbee's pairing, Doom's launch, and from REQUEST_THEME on the theme
- * page's choice. */
+ * Zigbee's pairing, Doom's launch, and the theme and room choices. */
 enum custom_request {
     REQUEST_MATTER_PAIRING = 0,
     REQUEST_ZIGBEE_PAIRING = 1,
     REQUEST_DOOM = 2,
     REQUEST_THEME = 3,
+    REQUEST_ROOM = 1024,
     REQUEST_SCHEDULE_ON = -1,
     REQUEST_SCHEDULE_OFF = -2,
     REQUEST_HOLD_ON = -3,
@@ -95,7 +100,7 @@ enum {
     CHOOSE_EXIT = 2,
 };
 
-/* Choice rows on every page but Themes, which has one per theme and Back. */
+/* Choice rows on every page except Themes and Rooms. */
 #define CHOICE_ROWS 5
 
 /* A pairing that nestlocal has not acknowledged after this many status
@@ -107,6 +112,7 @@ struct custom_flow {
     enum custom_page root;
     int action_failed;
     int theme_count;
+    int room_count;
     int hold_minutes;
     int hold_fraction;
     /* Matter has a controller: pairing asks before forgetting it. */
@@ -264,7 +270,10 @@ static inline int custom_matter_refresh(struct custom_flow *flow, const char *st
 /* Acts on the page's entry `choice`, asking `request` for what nestlocal
  * does. Returns CHOOSE_EXIT to leave the screen, else CHOOSE_STAY. */
 static int custom_choose(struct custom_flow *flow, int choice, int (*request)(int, void *), void *context) {
-    if (choice < 0 || choice > (flow->page == CUSTOM_THEMES ? flow->theme_count : CHOICE_ROWS - 1))
+    int last = flow->page == CUSTOM_ROOMS    ? flow->room_count
+               : flow->page == CUSTOM_THEMES ? flow->theme_count
+                                             : CHOICE_ROWS - 1;
+    if (choice < 0 || choice > last)
         return CHOOSE_STAY;
     flow->action_failed = 0;
     if (flow->page == CUSTOM_HOME) {
@@ -296,6 +305,11 @@ static int custom_choose(struct custom_flow *flow, int choice, int (*request)(in
             if (!flow->action_failed)
                 return custom_back_choice(flow);
         }
+    } else if (flow->page == CUSTOM_ROOMS) {
+        if (choice < flow->room_count)
+            flow->action_failed = request(REQUEST_ROOM + choice, context) != 0;
+        if (!flow->action_failed)
+            return custom_back_choice(flow);
     } else if (flow->page == CUSTOM_THEMES) {
         /* A theme choice goes back as Back does; the last entry is Back. */
         if (choice < flow->theme_count)

@@ -741,6 +741,7 @@ pub fn prepare_screen(
     // The settings menu shows an entry for each feature on.
     let sections = |source: &[u8]| -> Vec<_> {
         [
+            (settings.remote && !crate::nlclient::legacy_abi(source), crate::nlclient::menu::Section::Rooms),
             (settings.zigbee, crate::nlclient::menu::Section::Zigbee),
             (settings.matter.is_some(), crate::nlclient::menu::Section::Matter),
             (themes && crate::nlclient::theme::supported(source), crate::nlclient::menu::Section::Themes),
@@ -3011,6 +3012,7 @@ esac
         volume.files.insert(crate::nlclient::BINARY.into(), ("0:0".into(), 0o755, source.clone()));
         let run = |volume: &mut FakeVolume, options: &Options| {
             set_up_on_device(volume, Device::Diamond3, options, b"ARMV7", &mut no_pki, false, &|source, sections| {
+                assert_eq!(sections.contains(&crate::nlclient::menu::Section::Rooms), options.remote);
                 let build = if options.remote {
                     crate::nlclient::builder::build_remote
                 } else {

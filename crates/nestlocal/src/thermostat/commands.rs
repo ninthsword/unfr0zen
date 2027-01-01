@@ -202,6 +202,11 @@ impl Bridge {
             .is_some_and(|o| o.value.get("temperature_scale").and_then(Value::as_str) == Some("F"))
     }
 
+    /// Eco follows the local dial even when a remote follows a coarser device.
+    pub(crate) fn eco_step(&self, fahrenheit: bool) -> Step {
+        Step::of(fahrenheit, self.rounding.rounded())
+    }
+
     /// What the setpoints written and reported are rounded to: the dial's
     /// step.
     pub(crate) fn setpoint_step(&self) -> Step {
@@ -797,8 +802,12 @@ impl Bridge {
                 }
                 device(fields! {field => num(t)})
             }
-            "away_temperature_low" => device(fields! {name => num(temperature(arg, ECO_LOW, self.fahrenheit())?)}),
-            "away_temperature_high" => device(fields! {name => num(temperature(arg, ECO_HIGH, self.fahrenheit())?)}),
+            "away_temperature_low" => {
+                device(fields! {name => num(setpoint(arg, ECO_LOW, self.eco_step(self.fahrenheit()))?)})
+            }
+            "away_temperature_high" => {
+                device(fields! {name => num(setpoint(arg, ECO_HIGH, self.eco_step(self.fahrenheit()))?)})
+            }
 
             // While Heat Pump Balance is on the unit sets the aux heat
             // lockout itself and puts back any other: a lockout of one's
@@ -969,6 +978,12 @@ impl Bridge {
                 let status = crate::thermostat::remote::parse(arg)?;
                 let dev = self.store.get(&format!("device.{}", self.serial)).map(|o| o.value).unwrap_or_default();
                 Ok(remote.set(status, &dev).map(|change| ("device".into(), change)))
+            }
+
+            crate::thermostat::remote::ROOMS => {
+                let remote = self.remote.get().ok_or("not a remote thermostat")?;
+                remote.set_rooms(crate::thermostat::remote::RemoteRooms::parse(arg)?);
+                Ok(None)
             }
 
             // The other devices it stands in for.
@@ -1354,13 +1369,26 @@ mod tests {
             ("target", "35.0", "target_temperature", 35.0),
             ("target_low", "19.3", "target_temperature_low", 19.3),
             ("target_high", "24.7", "target_temperature_high", 24.7),
+            ("away_temperature_low", "18.8", "away_temperature_low", 18.8),
+            ("away_temperature_high", "24.2", "away_temperature_high", 24.2),
             // The other temperatures keep the screen's steps.
             ("temperature_lock_low", "20.3", LOCK_LOW, 20.5),
-            ("away_temperature_low", "18.8", "away_temperature_low", 19.0),
         ] {
             assert_eq!(written(name, arg, field), num(want), "{name} {arg}");
         }
+        for (key, below, low, high, above) in [
+            ("away_temperature_low", "4.4", "4.5", "21.0", "21.1"),
+            ("away_temperature_high", "23.9", "24.0", "32.0", "32.1"),
+        ] {
+            for arg in [below, above] {
+                assert!(b.fields(key, arg).is_err());
+            }
+            for arg in [low, high] {
+                assert_eq!(written(key, arg, key), num(arg.parse().unwrap()));
+            }
+        }
         b.store.merge("device.S", &fields! {"temperature_scale" => "F"}, 0, 0, true);
+        assert_eq!(written("away_temperature_low", "18.7", "away_temperature_low"), num(18.88889));
         assert_eq!(written("target", "21.7778", "target_temperature"), num(21.66667), "whole °F still");
     }
 

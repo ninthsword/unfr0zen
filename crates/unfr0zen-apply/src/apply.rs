@@ -136,12 +136,10 @@ fn check_nlclient(objects: &Path, stock: &Path) -> Result<()> {
     let modern = fs::read(objects.join("custom-screen.o"))?;
     let legacy = compact.then(|| fs::read(objects.join("custom-screen-legacy.o"))).transpose()?;
     let mut checked = 0;
-    for mask in 0..1 << Section::ALL.len() {
+    let available = if compact { Section::LEGACY.as_slice() } else { Section::ALL.as_slice() };
+    for mask in 0..1 << available.len() {
         let sections: Vec<_> =
-            Section::ALL.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, s)| *s).collect();
-        if compact && (sections.contains(&Section::Themes) || sections.len() > Section::LEGACY.len()) {
-            continue;
-        }
+            available.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, s)| *s).collect();
         let built = link_screen(&source, &modern, legacy.as_deref(), &sections, false)
             .map_err(|e| failure(format!("{sections:?}: {e}")))?;
         let patch = nlclient::Patch::parse(&built.journal)?;

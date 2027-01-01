@@ -118,6 +118,7 @@ impl Bridge {
         // step with the stock rounding, else its finest, 0.1.
         let fahrenheit = sprint(dev.get("temperature_scale")) == "F";
         let step = self.rounding.step(dev, sh).degrees();
+        let eco_step = self.eco_step(fahrenheit).degrees();
         let precision = if self.rounding.rounded() { Step::of(fahrenheit, true).degrees() } else { 0.1 };
         let mut climate = fields! {
             "state_topic" => Value::Null,
@@ -442,7 +443,7 @@ impl Bridge {
                 "Eco heat temperature",
                 ECO_LOW.0,
                 ECO_LOW.1,
-                step,
+                eco_step,
                 "°C",
                 "temperature",
             );
@@ -454,7 +455,7 @@ impl Bridge {
                 "Eco cool temperature",
                 ECO_HIGH.0,
                 ECO_HIGH.1,
-                step,
+                eco_step,
                 "°C",
                 "temperature",
             );

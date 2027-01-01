@@ -660,6 +660,8 @@ impl Bridge {
     /// power and the stand-in sensor.
     fn shown(&self, dev: &Fields, sh: &Fields) -> Fields {
         let mut shown = self.state(dev, sh);
+        let eco_step = self.eco_step(dev.get("temperature_scale").and_then(Value::as_str) == Some("F"));
+        shown.insert("eco_step".into(), num(eco_step.degrees()));
         if let Some((heat, cool)) = eco_targets(&shown) {
             let low = heat.map_or(Value::Null, num);
             let high = cool.map_or(Value::Null, num);
@@ -701,7 +703,10 @@ impl Bridge {
         }
         shown.insert("external_power".into(), self.power.external().map_or(Value::Null, Value::from));
         if let Some(remote) = self.remote.get() {
-            use crate::thermostat::remote::{COMMAND, DEVICES, STATUSES};
+            use crate::thermostat::remote::{COMMAND, DEVICES, ROOMS, ROOM_PICK, STATUSES};
+            let (rooms, pick) = remote.room_snapshot();
+            shown.insert(ROOMS.into(), serde_json::to_value(rooms).unwrap_or_default());
+            shown.insert(ROOM_PICK.into(), serde_json::to_value(pick).unwrap_or_default());
             shown.insert(COMMAND.into(), STATUSES[remote.status()].0.into());
             shown.insert("target_humidity_step".into(), self.target_humidity_step().into());
             shown.insert(DEVICES.into(), serde_json::to_value(remote.devices()).unwrap_or_default());

@@ -119,6 +119,33 @@ fn discovery_follows_the_equipment() {
 }
 
 #[test]
+fn remote_eco_uses_the_local_step() {
+    let b = test_bridge();
+    let dev = fields! {"temperature_scale" => "C"};
+    let sh = fields! {"can_heat" => true, "can_cool" => true};
+    b.store.merge("device.S", &dev, 0, 0, true);
+    assert_eq!(b.shown(&dev, &sh)["eco_step"], json!(0.5));
+    assert_eq!(b.shown(&fields! {"temperature_scale" => "F"}, &sh)["eco_step"], json!(1));
+    assert!(b.apply("mqtt", "remote_rooms", "{}").is_err());
+    let _ = b.remote.set(Default::default());
+    b.apply("mqtt", "stock_temperature_rounding", "OFF").unwrap();
+    b.apply("mqtt", "remote_devices", r#"{"step":1}"#).unwrap();
+    b.announce(&dev, &sh);
+    let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
+    let config = |path: &str| serde_json::from_str::<Value>(&configs[&format!("homeassistant/{path}/config")]).unwrap();
+    assert_eq!(config("climate/nestlocal_s/thermostat")["temp_step"], json!(1));
+    for name in ["away_temperature_low", "away_temperature_high"] {
+        assert_eq!(config(&format!("number/nestlocal_s/{name}"))["step"], json!(0.1));
+    }
+    let state = b.shown(&dev, &sh);
+    assert_eq!(state["eco_step"], json!(0.1));
+    assert_eq!(state["remote_rooms"]["rooms"], json!([]));
+    assert_eq!(state["remote_room_pick"], Value::Null);
+    b.apply("mqtt", "away_temperature_low", "18.7").unwrap();
+    assert_eq!(b.store.get("device.S").unwrap().value["away_temperature_low"], json!(18.7));
+}
+
+#[test]
 fn remote_humidity_step_is_shown_and_announced() {
     let b = test_bridge();
     let dev = fields! {"has_humidifier" => true};

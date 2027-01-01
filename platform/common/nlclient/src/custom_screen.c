@@ -1,5 +1,5 @@
 /* unfr0zen's settings screens, linked into the unit's stock nlclient: the
- * Zigbee, Matter, Themes, Schedule, Doom and UNFR0ZEN entries of the
+ * Rooms, Zigbee, Matter, Themes, Schedule, Doom and UNFR0ZEN entries of the
  * settings menu, one screen each (custom_root). UNFR0ZEN's takes Legal
  * Info's factory, which also builds and adds the others. It draws through
  * stock text layout, selection and image APIs, no framebuffer drawing of its
@@ -235,6 +235,7 @@ DECLARE_LAYOUT(SECTIONS);
 #define SCHEDULE_GLYPH       IMAGES "G_unfr0zen_schedule_80px.png"
 #define ZIGBEE_GLYPH         IMAGES "G_unfr0zen_zigbee_80px.png"
 #define MATTER_GLYPH         IMAGES "G_unfr0zen_matter_80px.png"
+#define ROOMS_GLYPH          IMAGES "G_unfr0zen_rooms_80px.png"
 #define THEMES_GLYPH         IMAGES "G_unfr0zen_themes_80px.png"
 #define DOOM_GLYPH           IMAGES "G_unfr0zen_doom_80px.png"
 /* The gen E's: opaque white, 52 px, as its own menu draws them. */
@@ -242,6 +243,7 @@ DECLARE_LAYOUT(SECTIONS);
 #define GEN_E_SCHEDULE_GLYPH IMAGES "G_unfr0zen_schedule_52px.png"
 #define GEN_E_ZIGBEE_GLYPH   IMAGES "G_unfr0zen_zigbee_52px.png"
 #define GEN_E_MATTER_GLYPH   IMAGES "G_unfr0zen_matter_52px.png"
+#define GEN_E_ROOMS_GLYPH    IMAGES "G_unfr0zen_rooms_52px.png"
 #define GEN_E_THEMES_GLYPH   IMAGES "G_unfr0zen_themes_52px.png"
 #define GEN_E_DOOM_GLYPH     IMAGES "G_unfr0zen_doom_52px.png"
 /* Doom's title, made from the WAD when the app installs Doom (246x120). */
@@ -254,6 +256,10 @@ DECLARE_LAYOUT(SECTIONS);
 #define MATTER_REQUEST       RUN "matter-reset.request"
 #define MATTER_CANCEL        RUN "matter-cancel.request"
 #define MATTER_PAIRED        RUN "matter.paired"
+#define ROOM_REQUEST         RUN "room.request"
+#define ROOM_CATALOG         RUN "rooms.catalog"
+#define ROOM_STATUS          RUN "rooms.status"
+#define ROOM_SUBTITLE        RUN "rooms.subtitle"
 #define THEME_REQUEST        RUN "theme.request"
 #define SCHEDULE_STATUS      RUN "schedule.status"
 #define THEME_STATUS         RUN "theme.status"
@@ -400,6 +406,8 @@ typedef void draw_scaled_fn(void *context, int x, int y, void *image, int style,
 #define LABEL_SIZE            96
 /* A short line read from a file: a version, a theme's name, a board model. */
 #define LINE_SIZE             64
+/* remote.rs ROOM_ID_MAX (128 bytes) plus the terminator. */
+#define ROOM_ID_SIZE          129
 /* Two decimal numbers and the space between them. */
 #define NUMBERS_SIZE          24
 /* A setting nestlocal writes: a timeout or a brightness. */
@@ -455,6 +463,7 @@ struct custom_state {
     nl_string *choices;
     int choice_capacity;
     struct theme_catalog themes;
+    struct theme_catalog rooms;
     u32 flags[3];
     u32 *choice_flags;
     const char **choice_ids;
@@ -1020,12 +1029,11 @@ int custom_shared_commit(void *bucket) { return after_commit(bucket, native_shar
 int custom_schedule_commit(void *bucket) { return after_commit(bucket, native_schedule_commit(bucket)); }
 
 /* --- Pages ---------------------------------------------------------------- */
-/* The themes nestlocal offers (theme.catalog, "id\tlabel\n" lines), or
- * Stock alone. */
-static void load_themes(struct theme_catalog *themes) {
+/* Theme and room catalogs contain one "id\tlabel\n" per choice. */
+static void load_catalog(struct theme_catalog *cat, const char *path, const char *fallback) {
     unsigned int capacity = THEME_CATALOG_START, used = 0;
     char *text = native_new(capacity);
-    void *file = native_fopen(RUN "theme.catalog", "r");
+    void *file = native_fopen(path, "r");
     if (file) {
         for (;;) {
             unsigned int n = native_fread(text + used, 1, capacity - used - 1, file);
@@ -1041,8 +1049,9 @@ static void load_themes(struct theme_catalog *themes) {
         native_fclose(file);
     }
     if (!used) {
-        bytes_copy(text, "stock\tStock\n", 12);
-        used = 12;
+        while (fallback[used])
+            used++;
+        bytes_copy(text, fallback, used);
     }
     text[used] = 0;
     int count = 0;
@@ -1067,14 +1076,14 @@ static void load_themes(struct theme_catalog *themes) {
             label = 0;
         }
     }
-    if (themes->text)
-        native_delete(themes->text);
-    if (themes->ids)
-        native_delete(themes->ids);
-    themes->text = text;
-    themes->ids = ids;
-    themes->labels = labels;
-    themes->count = index;
+    if (cat->text)
+        native_delete(cat->text);
+    if (cat->ids)
+        native_delete(cat->ids);
+    cat->text = text;
+    cat->ids = ids;
+    cat->labels = labels;
+    cat->count = index;
 }
 /* Room for `count` choice rows. */
 static void choices_capacity(struct custom_state *s, int count) {
@@ -1122,7 +1131,7 @@ static int service_unready(const char *status) {
            same_text(status, "Starting Zigbee...") || same_text(status, "Radio unavailable. Try again.");
 }
 /* custom_choose's requests (enum custom_request), as files nestlocal takes:
- * the theme's name in theme.request, else "1" in the action's request
+ * a room or theme ID in its request file, else "1" in the action's request
  * file once its service is ready. 0 once written, else nonzero. */
 static int request_action(int which, void *context) {
     struct custom_state *s = context;
@@ -1155,6 +1164,16 @@ static int request_action(int which, void *context) {
                 command[length++] = *text++;
         }
         return write_request(SCHEDULE_REQUEST ".tmp", SCHEDULE_REQUEST, command, length);
+    }
+    if (which >= REQUEST_ROOM) {
+        int idx = which - REQUEST_ROOM;
+        if (idx >= s->rooms.count)
+            return -1;
+        const char *id = s->rooms.ids[idx];
+        unsigned int length = 0;
+        while (id[length])
+            length++;
+        return write_request(ROOM_REQUEST ".tmp", ROOM_REQUEST, id, length);
     }
     if (which >= REQUEST_THEME) {
         if (which - REQUEST_THEME >= s->themes.count)
@@ -1332,10 +1351,11 @@ static void show(void *raw, int opening) {
     if (opening)
         s->locale = read_locale();
     int doom = s->flow.page == CUSTOM_DOOM, theme = s->flow.page == CUSTOM_THEMES;
+    int room = s->flow.page == CUSTOM_ROOMS;
     int schedule = custom_schedule_page(s->flow.page);
     if (schedule)
         schedule_detail(s);
-    if (s->flow.page != CUSTOM_HOME && !schedule && !doom && !theme) {
+    if (s->flow.page != CUSTOM_HOME && !schedule && !doom && !theme && !room) {
         read_status(s->flow.page, s->status, sizeof(s->status));
         if (s->flow.page == CUSTOM_MATTER && !s->flow.action_failed &&
             custom_matter_refresh(&s->flow, s->status, 0, &s->activity_started, 0))
@@ -1343,18 +1363,23 @@ static void show(void *raw, int opening) {
     }
     native_config_invalidate(&s->config);
     if (theme && opening) {
-        load_themes(&s->themes);
+        load_catalog(&s->themes, RUN "theme.catalog", "stock\tStock\n");
         s->flow.theme_count = s->themes.count;
     }
-    choices_capacity(s, theme && s->themes.count + 1 > CHOICE_ROWS ? s->themes.count + 1 : CHOICE_ROWS);
+    if (room && opening) {
+        load_catalog(&s->rooms, ROOM_CATALOG, "");
+        s->flow.room_count = s->rooms.count;
+    }
     int activity = custom_activity(s->flow.page);
     int matter_pairing = s->flow.page == CUSTOM_MATTER_PAIRING;
     int choice_count = s->flow.page == CUSTOM_SCHEDULE_HOME                                  ? 4
                        : s->flow.page == CUSTOM_HOME || s->flow.page == CUSTOM_HOLD_DURATION ? 1
                        : schedule                                                            ? 3
+                       : room                                                                ? s->rooms.count + 1
                        : theme                                                               ? s->themes.count + 1
                        : activity                                                            ? 1
                                                                                              : 2;
+    choices_capacity(s, choice_count > CHOICE_ROWS ? choice_count : CHOICE_ROWS);
     s->flags[0] = s->flags[1] = s->flags[2] = 0;
     bytes_zero(s->choice_flags, s->choice_capacity * sizeof(u32));
     s->config.text_count = activity ? 3 : 2;
@@ -1411,6 +1436,23 @@ static void show(void *raw, int opening) {
             if (s->flow.page == CUSTOM_SCHEDULE && s->schedule_on >= 0)
                 check_choices(s, 2, s->schedule_on ? 0 : 1);
         }
+    } else if (room) {
+        localized_copy(s, &s->text[0],
+                       s->flow.action_failed ? "nestlocal is unavailable. Try again."
+                       : !s->rooms.count     ? "No rooms configured in Home Assistant."
+                                             : "Choose the room to control.");
+        native_string_copy(&s->text[1], "");
+        s->config.text_count = 1;
+        char active_id[ROOM_ID_SIZE];
+        read_text(ROOM_STATUS, active_id, sizeof(active_id), "");
+        int current = -1;
+        for (int i = 0; i < s->rooms.count; i++) {
+            native_string_copy(&s->choices[i], s->rooms.labels[i]);
+            if (same_text(active_id, s->rooms.ids[i]))
+                current = i;
+        }
+        check_choices(s, s->rooms.count, current);
+        localized_copy(s, &s->choices[s->rooms.count], "BACK");
     } else if (theme) {
         localized_copy(s, &s->text[0],
                        s->flow.action_failed ? "nestlocal is unavailable. Try again."
@@ -1475,7 +1517,8 @@ static void show(void *raw, int opening) {
     void *base = common(raw);
     /* The choices' ids, as the stock menu names its rows. */
     for (int i = 0; i < choice_count; i++)
-        s->choice_ids[i] = theme    ? (i < s->themes.count ? s->themes.ids[i] : "back")
+        s->choice_ids[i] = room     ? (i < s->rooms.count ? s->rooms.ids[i] : "back")
+                           : theme    ? (i < s->themes.count ? s->themes.ids[i] : "back")
                            : i == 0 ? "first"
                            : i == 1 ? "second"
                            : i == 2 ? "third"
@@ -1548,7 +1591,7 @@ static void refresh_status(void *raw) {
         return;
     }
     if (s->flow.page == CUSTOM_HOME || s->flow.page == CUSTOM_ZIGBEE_CONFIRM || s->flow.page == CUSTOM_MATTER_CONFIRM ||
-        s->flow.page == CUSTOM_DOOM || s->flow.page == CUSTOM_THEMES)
+        s->flow.page == CUSTOM_DOOM || s->flow.page == CUSTOM_THEMES || s->flow.page == CUSTOM_ROOMS)
         return;
     enum custom_page before = s->flow.page;
     int pending = 0;
@@ -1780,6 +1823,8 @@ static void title(void *screen) {
         heading = "\nZIGBEE";
     if (root == CUSTOM_MATTER)
         heading = "\nMATTER";
+    if (root == CUSTOM_ROOMS)
+        heading = "\nROOMS";
     if (root == CUSTOM_THEMES)
         heading = "\nTHEMES";
     if (root == CUSTOM_DOOM)
@@ -1787,8 +1832,14 @@ static void title(void *screen) {
     if (root == CUSTOM_SCHEDULE_HOME)
         heading = "\nSCHEDULE MODE";
     localized_copy(s, (nl_string *)((u8 *)screen + SCREEN_TITLE), heading);
-    localized_copy(s, (nl_string *)((u8 *)screen + SCREEN_SUBTITLE),
-                   root == CUSTOM_SCHEDULE_HOME ? schedule_subtitle() : "");
+    nl_string *detail = (nl_string *)((u8 *)screen + SCREEN_SUBTITLE);
+    if (root == CUSTOM_ROOMS) {
+        char subtitle[LINE_SIZE];
+        read_text(ROOM_SUBTITLE, subtitle, sizeof(subtitle), "");
+        native_string_copy(detail, subtitle);
+    } else {
+        localized_copy(s, detail, root == CUSTOM_SCHEDULE_HOME ? schedule_subtitle() : "");
+    }
     native_rebuild_title(screen);
 }
 /* A copy of the drawing context's vtable whose text call lifts the title,
@@ -1845,6 +1896,7 @@ static int screen_draw(void *screen, void *context) {
                 s->menu_glyph = native_image_load(root == CUSTOM_SCHEDULE_HOME ? GEN_E_SCHEDULE_GLYPH
                                                   : root == CUSTOM_ZIGBEE      ? GEN_E_ZIGBEE_GLYPH
                                                   : root == CUSTOM_MATTER      ? GEN_E_MATTER_GLYPH
+                                                  : root == CUSTOM_ROOMS       ? GEN_E_ROOMS_GLYPH
                                                   : root == CUSTOM_THEMES      ? GEN_E_THEMES_GLYPH
                                                   : root == CUSTOM_DOOM        ? GEN_E_DOOM_GLYPH
                                                                                : GEN_E_MENU_GLYPH,
@@ -1853,6 +1905,7 @@ static int screen_draw(void *screen, void *context) {
                 s->menu_glyph = native_image_load(root == CUSTOM_SCHEDULE_HOME ? SCHEDULE_GLYPH
                                                   : root == CUSTOM_ZIGBEE      ? ZIGBEE_GLYPH
                                                   : root == CUSTOM_MATTER      ? MATTER_GLYPH
+                                                  : root == CUSTOM_ROOMS       ? ROOMS_GLYPH
                                                   : root == CUSTOM_THEMES      ? THEMES_GLYPH
                                                   : root == CUSTOM_DOOM        ? DOOM_GLYPH
                                                                                : MENU_GLYPH,

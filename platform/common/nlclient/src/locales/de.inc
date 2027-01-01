@@ -1,4 +1,7 @@
 /* Keep the message IDs in the same order as en.inc. */
+TEXT(ROOMS_TITLE, "\nRÄUME")
+TEXT(ROOMS_CHOOSE, "Raum zur Steuerung auswählen.")
+TEXT(ROOMS_EMPTY, "Keine Räume in Home Assistant eingerichtet.")
 TEXT(THEMES_TITLE, "\nDESIGNS")
 TEXT(SCHEDULE_TITLE, "\nPROGRAMM")
 TEXT(HOLD_UPPER, "HALTEN")

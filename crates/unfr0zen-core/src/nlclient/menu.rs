@@ -1,4 +1,4 @@
-//! The settings menu's entries: Zigbee, Matter, Themes, SCHEDULE and Doom
+//! The settings menu's entries: Rooms, Zigbee, Matter, Themes, SCHEDULE and Doom
 //! after its first entry, each but SCHEDULE only with its feature on, and
 //! UNFR0ZEN in Legal Info's place. UNFR0ZEN takes Legal Info's factory,
 //! which builds the other entries' screens too and adds them to nlclient's
@@ -308,6 +308,7 @@ fn menu_loop(elf: &Elf, arm: &Arm, list: u32, count: usize) -> Result<(u32, Vec<
 /// An entry shown only with its feature on, in the menu's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
+    Rooms,
     Zigbee,
     Matter,
     Themes,
@@ -316,14 +317,20 @@ pub enum Section {
 
 impl Section {
     /// Every section, in the menu's order.
-    pub const ALL: [Section; 4] = [Section::Zigbee, Section::Matter, Section::Themes, Section::Doom];
+    pub const ALL: [Section; 5] = [Section::Rooms, Section::Zigbee, Section::Matter, Section::Themes, Section::Doom];
 
     /// The 5.6-7 ABI has no reviewed theme preload.
     pub const LEGACY: [Section; 3] = [Section::Zigbee, Section::Matter, Section::Doom];
 
     /// Its bit in the screen object's SECTIONS (custom_flow.h).
     fn bit(self) -> u32 {
-        1 << self as u32
+        match self {
+            Self::Zigbee => 1,
+            Self::Matter => 2,
+            Self::Themes => 4,
+            Self::Doom => 8,
+            Self::Rooms => 32,
+        }
     }
 }
 
@@ -459,6 +466,6 @@ mod tests {
     #[test]
     fn section_bits_match_the_screen_objects() {
         let bits: Vec<_> = Section::ALL.iter().map(|s| s.bit()).collect();
-        assert_eq!(bits, [1, 2, 4, 8]);
+        assert_eq!(bits, [32, 1, 2, 4, 8]);
     }
 }
