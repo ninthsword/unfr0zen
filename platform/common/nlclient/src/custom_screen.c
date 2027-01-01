@@ -432,6 +432,7 @@ struct custom_state {
     struct custom_flow flow;
     enum custom_locale locale;
     int active;
+    int exit_home;
     int at_top;
     void *refresh_request;
     char status[STATUS_SIZE];
@@ -1556,10 +1557,27 @@ static void show(void *raw, int opening) {
     native_scroll_target((u8 *)raw + LAYER_SCROLLER, target);
     FLOAT(raw, LAYER_SCROLL_Y) = offset;
 }
+#ifndef CUSTOM_LEGACY_ABI
+/* Settings leaves for the dial on Back, for its carousel on a click. */
+static int queue_back(void *globals) {
+    void *client = stock_client(globals);
+    if (!client)
+        return 0;
+    void *event = native_new(EVENT_SIZE);
+    if (!event)
+        return 0;
+    native_activity_ctor(event);
+    native_activity_init(event, EVENT_BACK, 0);
+    native_enqueue(client, event, 0);
+    return 1;
+}
+#endif
 /* The layer's click: acts on the selected choice. RESULT_EXIT leaves the
  * screen. */
 static int click(void *raw) {
     struct custom_state *s = state(raw);
+    if (s->exit_home)
+        return RESULT_HANDLED;
     keeper_start(PTR(common(raw), COMMON_GLOBALS));
     int selected = (int)WORD(common(raw), COMMON_SELECTION);
     enum custom_page before = s->flow.page;
@@ -1567,6 +1585,15 @@ static int click(void *raw) {
     read_text(MATTER_PAIRED, paired, sizeof(paired), "1");
     s->flow.matter_paired = paired[0] != '0';
     int result = custom_choose(&s->flow, selected, request_action, s);
+    if (result == CHOOSE_HOME) {
+#ifndef CUSTOM_LEGACY_ABI
+        if (queue_back(PTR(common(raw), COMMON_GLOBALS))) {
+            s->exit_home = 1;
+            return RESULT_HANDLED;
+        }
+#endif
+        return RESULT_EXIT;
+    }
     if (s->flow.page != before && custom_activity(s->flow.page)) {
         s->activity_ticks = 0;
         s->activity_started = 0;
@@ -1680,6 +1707,7 @@ static int layer_event(void *raw, void *event, void *target) {
     u32 type = native_event_type(event);
     struct custom_state *s = state(raw);
     if (type == EVENT_TIMEOUT && native_timeout_id(event) == (u32)s) {
+        s->exit_home = 0;
 #ifdef CUSTOM_TRACE
         trace(raw, type, native_timeout_id(event));
 #endif
@@ -1933,6 +1961,7 @@ static void enter_screen(void *screen) {
     s->drawn = 0;
     attempt_begin();
     s->active = 1;
+    s->exit_home = 0;
     s->flow.page = s->flow.root;
     s->flow.action_failed = 0;
     load_image(raw_layer(screen));
@@ -1941,9 +1970,10 @@ static void enter_screen(void *screen) {
     schedule_refresh(raw_layer(screen));
 }
 static void exit_screen(void *screen) {
-    state(raw_layer(screen))->active = 0;
-    stop_refresh(raw_layer(screen));
     struct custom_state *s = state(raw_layer(screen));
+    s->active = 0;
+    s->exit_home = 0;
+    stop_refresh(raw_layer(screen));
     for (int i = 0; i < ACTIVITY_FRAMES; i++) {
         release_image(s->activity_images[i]);
         s->activity_images[i] = 0;
@@ -1959,9 +1989,16 @@ static int screen_event(void *screen, void *event, void *target) {
 #endif
     /* Settings' inherited dispatcher sends EVENT_BACK for back navigation.
      * Consume it within a child page; the parent keeps the stock exit path. */
-    if (type == EVENT_BACK && custom_back(&state(raw)->flow)) {
-        show(raw, 1);
-        return 1;
+    if (type == EVENT_BACK) {
+        struct custom_state *s = state(raw);
+        if (s->exit_home) {
+            s->exit_home = 0;
+            return RESULT_EXIT;
+        }
+        if (custom_back(&s->flow)) {
+            show(raw, 1);
+            return RESULT_HANDLED;
+        }
     }
     /* The third argument is the event destination. GetType may clobber r2;
      * forward the saved destination, including NULL for user input. */

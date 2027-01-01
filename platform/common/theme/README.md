@@ -15,6 +15,12 @@ ring, the button, the menus and the setpoints.
 | `crates/nestlocal/src/nlclient/theme.rs` (`-themes`) | Offers the installed themes in Settings → Themes, keeps the choice in `/media/data/nestlocal.theme`, and hands the library the theme with the device and shared buckets, the fields of MQTT's state topic and Home Assistant's weather.                                                              |
 | `unfr0zen-core`'s `nlclient::theme`                  | Writes `/etc/unfr0zen/theme.bindings` for the unit's stock nlclient at setup.                                                                                                                                                                                                                        |
 
+On Stock, the active room appears below the temperature and above the
+equipment icons. The dial reads `rooms.subtitle` in `/var/run/unfr0zen`,
+falling back to the label in `rooms.catalog` for the ID in `rooms.status`.
+It needs the weather bindings to measure the caption. An inotify watch
+requests a redraw on changes without polling or waking the display.
+
 ## How the theme is drawn
 
 The dial's draw places a marker image the display's size

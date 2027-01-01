@@ -98,6 +98,7 @@ enum custom_request {
 enum {
     CHOOSE_STAY = 1,
     CHOOSE_EXIT = 2,
+    CHOOSE_HOME = 3,
 };
 
 /* Choice rows on every page except Themes and Rooms. */
@@ -268,7 +269,7 @@ static inline int custom_matter_refresh(struct custom_flow *flow, const char *st
 }
 
 /* Acts on the page's entry `choice`, asking `request` for what nestlocal
- * does. Returns CHOOSE_EXIT to leave the screen, else CHOOSE_STAY. */
+ * does. A room pick leaves Settings entirely. */
 static int custom_choose(struct custom_flow *flow, int choice, int (*request)(int, void *), void *context) {
     int last = flow->page == CUSTOM_ROOMS    ? flow->room_count
                : flow->page == CUSTOM_THEMES ? flow->theme_count
@@ -306,10 +307,10 @@ static int custom_choose(struct custom_flow *flow, int choice, int (*request)(in
                 return custom_back_choice(flow);
         }
     } else if (flow->page == CUSTOM_ROOMS) {
-        if (choice < flow->room_count)
-            flow->action_failed = request(REQUEST_ROOM + choice, context) != 0;
-        if (!flow->action_failed)
+        if (choice == flow->room_count)
             return custom_back_choice(flow);
+        flow->action_failed = request(REQUEST_ROOM + choice, context) != 0;
+        return flow->action_failed ? CHOOSE_STAY : CHOOSE_HOME;
     } else if (flow->page == CUSTOM_THEMES) {
         /* A theme choice goes back as Back does; the last entry is Back. */
         if (choice < flow->theme_count)

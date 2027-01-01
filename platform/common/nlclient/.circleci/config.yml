@@ -38,6 +38,8 @@ jobs:
             /tmp/tenths-test
             clang -std=c11 -Wall -Wextra -Werror platform/common/theme/tests/humidity_test.c -o /tmp/humidity-test
             /tmp/humidity-test
+            clang -std=c11 -Wall -Wextra -Werror platform/common/theme/tests/room_label_test.c -o /tmp/room-label-test
+            /tmp/room-label-test
 
   # The private corpus follows reference-images/main independently of this
   # repository, so this check runs even when its build inputs are cached.

@@ -377,7 +377,9 @@ menu has too few slots and omits it. Home Assistant supplies the choices
 over MQTT with `set/remote_rooms`. Under `/var/run/unfr0zen`, nestlocal
 writes `rooms.catalog` (one `id<TAB>label` per line), the selected ID in
 `rooms.status` and the menu subtitle in `rooms.subtitle`. The screen
-renames the chosen ID into `room.request` and returns to Settings.
+renames the chosen ID into `room.request` and returns directly to the
+thermostat dial. BACK returns to the Settings carousel. If the request
+fails, ROOMS stays open and displays the error.
 Home Assistant acknowledges `remote_room_pick` by sending the catalog
 again with that ID active.
 

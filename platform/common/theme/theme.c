@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -40,11 +41,17 @@
 
 #include "tenths.h"
 #include "humidity.h"
+#include "room_label.h"
 
 #define BINDINGS          "/etc/unfr0zen/theme.bindings"
 /* On the scratch volume, with the themes (unfr0zen-core's common::scratch);
  * when it is gone the dial stays stock. */
 #define LIBRARY           "/media/scratch/.unfr0zen/lib/libnestlocal_theme.so"
+/* Room files (crates/nestlocal/src/thermostat/remote.rs). */
+#define ROOMS_DIR         "/var/run/unfr0zen"
+#define ROOMS_SUBTITLE    ROOMS_DIR "/rooms.subtitle"
+#define ROOMS_STATUS      ROOMS_DIR "/rooms.status"
+#define ROOMS_CATALOG     ROOMS_DIR "/rooms.catalog"
 /* nestlocal's files (crates/nestlocal/src/nlclient/theme.rs). */
 #define MARKER            "/var/run/unfr0zen/theme-marker.png"
 #define ENABLED           "/var/run/unfr0zen/theme.native.enabled"
@@ -90,6 +97,8 @@
 #define RANGE_STATE_OFFSET       0xec
 /* The figures layer's opacity (float). */
 #define FIGURES_OPACITY          0xa8
+/* The figures layer's caption colour (ARGB). */
+#define FIGURES_CAPTION_COLOR    0xac
 /* A view's screen, and a screen's active layer. */
 #define VIEW_SCREEN              0x34
 #define SCREEN_ACTIVE_LAYER      0x20
@@ -1196,7 +1205,7 @@ typedef void (*draw_string_fn)(void *, int, int, void *, int, int, int, int);
 typedef void (*draw_text_fn)(void *, int, int, const uint32_t *, int, int, int, int, int);
 /* A canvas's words: its faces, the one in use and its transform; the face of
  * the dial's small figure; and its methods drawing a string and characters. */
-enum { CANVAS_FACES = 1, CANVAS_FACE = 2, CANVAS_TRANSFORM = 5, SMALL_FACE = 0x3c / 4 };
+enum { CANVAS_FACES = 1, CANVAS_FACE = 2, CANVAS_TRANSFORM = 5, CAPTION_FACE = 0x34 / 4, SMALL_FACE = 0x3c / 4 };
 enum { DRAW_STRING = 0x24 / 4, DRAW_TEXT = 0x30 / 4 };
 /* What a measure gives: the ink's height and its top above the baseline (then
  * its bottom), and the advance. */
@@ -1471,7 +1480,7 @@ static unsigned find_own_khz(void) {
 /* When the theme's frame last started, for the ticker to pace the next. */
 static atomic_llong frame_started;
 static void replan(void);
-static int queue_redraw(void *g);
+static int queue_redraw(void *g, int room);
 /* The dial's draw: the native state for the theme, and the marker where the
  * dial would show. */
 static int draw(void *layer, void *ctx) {
@@ -1566,7 +1575,7 @@ static int draw(void *layer, void *ctx) {
          * update) and the next starts as soon as this one is shown. Sooner,
          * the ticker asks for it when it is due. */
         if (showing && atomic_load(&theme_due) <= painted && painted >= entered + SOFTWARE_FRAME_NS - lead() &&
-            !atomic_exchange(&pending, 1) && !queue_redraw(PTR(layer, LAYER_GLOBALS)))
+            !atomic_exchange(&pending, 1) && !queue_redraw(PTR(layer, LAYER_GLOBALS), 0))
             atomic_store(&pending, 0);
         replan();
         if (page) {
@@ -1624,11 +1633,120 @@ static int background(void *layer, void *ctx) {
     WORD(layer, LAYER_COLOR) = color;
     return result;
 }
+static int stock_display_width(void) {
+    static int width;
+    if (dial_size)
+        return (int)dial_size;
+    if (!width) {
+        FILE *file = fopen("/sys/class/graphics/fb0/virtual_size", "r");
+        if (!file || fscanf(file, "%d", &width) != 1 || width <= 0)
+            width = ROOM_LABEL_BASE_DISPLAY;
+        if (file)
+            fclose(file);
+    }
+    return width;
+}
+
+/* The UI thread alone reads the files. An atomic rename can change only the
+ * inode when two updates share a timestamp and length. */
+struct room_file {
+    int exists;
+    struct stat info;
+};
+static int room_changed(const char *path, struct room_file *previous) {
+    struct stat now;
+    int exists = stat(path, &now) == 0;
+    const struct stat *old = &previous->info;
+    int changed = exists != previous->exists;
+    if (exists) {
+        changed |= old->st_dev != now.st_dev || old->st_ino != now.st_ino || old->st_size != now.st_size ||
+                   old->st_mtim.tv_sec != now.st_mtim.tv_sec || old->st_mtim.tv_nsec != now.st_mtim.tv_nsec;
+        previous->info = now;
+    }
+    previous->exists = exists;
+    return changed;
+}
+static void read_room_file(const char *path, char *out, size_t capacity) {
+    FILE *file = fopen(path, "r");
+    size_t n = file ? fread(out, 1, capacity - 1, file) : 0;
+    out[n] = 0;
+    if (file)
+        fclose(file);
+}
+static void load_room_label(uint32_t *out, int *out_len) {
+    static struct room_file subtitle, status, catalog;
+    static uint32_t chars[ROOM_LABEL_MAX_CHARS];
+    static int len;
+    int changed = room_changed(ROOMS_SUBTITLE, &subtitle);
+    changed |= room_changed(ROOMS_STATUS, &status);
+    changed |= room_changed(ROOMS_CATALOG, &catalog);
+    if (changed) {
+        char label[65];
+        read_room_file(ROOMS_SUBTITLE, label, sizeof label);
+        len = room_label_decode(label, chars, ROOM_LABEL_MAX_CHARS);
+        if (!len && status.exists && catalog.exists) {
+            /* remote.rs: 16 rows of 128-byte IDs and 64-byte labels. */
+            char id[129], rows[16 * (128 + 1 + 64 + 1) + 1];
+            read_room_file(ROOMS_STATUS, id, sizeof id);
+            read_room_file(ROOMS_CATALOG, rows, sizeof rows);
+            if (room_label_lookup_catalog(rows, id, label, sizeof label))
+                len = room_label_decode(label, chars, ROOM_LABEL_MAX_CHARS);
+        }
+    }
+    memcpy(out, chars, len * sizeof *out);
+    *out_len = len;
+}
+static int room_advance(const uint32_t *chars, int len, int size, void *ctx) {
+    int box[4] = {0};
+    NATIVE(measure_fn, measure_text)(ctx, chars, len, size, box, 1, 0);
+    return box[ADVANCE];
+}
+static void draw_room_label(void *layer, void *ctx) {
+    void *g = PTR(layer, LAYER_GLOBALS);
+    if (nested(ctx) || !g || !thermostat_view(g))
+        return;
+    if (!measure_text) {
+        static int warned;
+        if (!warned)
+            fprintf(stderr, "theme: stock room label unavailable without weather bindings\n");
+        warned = 1;
+        return;
+    }
+    void **canvas = ctx, **methods = canvas[0], **faces = canvas[CANVAS_FACES];
+    if (!methods || !faces || !faces[CAPTION_FACE])
+        return;
+    float scale = NATIVE(float_fn, menu_scale)(g);
+    uint32_t color = room_label_color(WORD(layer, FIGURES_CAPTION_COLOR), FLOAT(layer, FIGURES_OPACITY), scale);
+    if (!(color >> 24))
+        return;
+    uint32_t chars[ROOM_LABEL_MAX_CHARS];
+    int len;
+    load_room_label(chars, &len);
+    if (!len)
+        return;
+
+    void *face = canvas[CANVAS_FACE];
+    uint32_t saved = WORD(ctx, CONTEXT_CLEAR_COLOR);
+    canvas[CANVAS_FACE] = faces[CAPTION_FACE];
+    int size, minimum, y, width;
+    room_label_metrics(stock_display_width(), scale, &size, &minimum, &y, &width);
+    int advance;
+    len = room_label_fit(chars, len, &size, minimum, width, room_advance, ctx, &advance);
+    WORD(ctx, CONTEXT_CLEAR_COLOR) = color;
+    ((draw_text_fn)methods[DRAW_TEXT])(canvas, room_label_center_x(advance), y, chars, len, size, scale != 1.0f, 0, 0);
+    canvas[CANVAS_FACE] = face;
+    WORD(ctx, CONTEXT_CLEAR_COLOR) = saved;
+}
+static void start_room_watcher(void);
 /* The thermostat's figures (over the dial): the theme has its own. */
 static int figures(void *layer, void *ctx) {
     preview_figures = layer;
-    if (!selected())
-        return stock_figures(layer, ctx);
+    if (!selected()) {
+        start_room_watcher();
+        int result = stock_figures(layer, ctx);
+        draw_room_label(layer, ctx);
+        return result;
+    }
     return settings_view(PTR(layer, LAYER_GLOBALS)) ? preview(ctx, PTR(layer, LAYER_GLOBALS)) : 0;
 }
 
@@ -1639,7 +1757,9 @@ struct handler {
     void *vtable;
     int (*handle)(struct handler *, void *);
     void *globals;
+    int room;
 };
+static atomic_int room_redraw_pending;
 /* nlClient's results for a handled event: 1 redraws while the display is
  * lit; 5 would light it first, re-arming the backlight's ramp each time. */
 enum {
@@ -1648,6 +1768,12 @@ enum {
 };
 static int redraw(struct handler *h, void *event) {
     (void)event;
+    /* A room update must never light the display, even while benching. */
+    if (h->room) {
+        atomic_store(&room_redraw_pending, 0);
+        NATIVE(void_fn, delete_native)(h);
+        return RESULT_REDRAW;
+    }
     /* Automatic brightness, seeded once from the native ambient light sampler. */
     if (brightness_manager && read_als && !atomic_load(&ambient_ready)) {
         void *manager = NATIVE(pointer_fn, brightness_manager)(h->globals);
@@ -1773,14 +1899,14 @@ static void *ticker(void *unused) {
             continue;
         }
         stalled = 0;
-        if (!queue_redraw(g))
+        if (!queue_redraw(g, 0))
             atomic_store(&pending, 0);
     }
     return 0;
 }
 /* Queues a redraw on nlclient's event queue: false when its client is not
  * the stock one's. */
-static int queue_redraw(void *g) {
+static int queue_redraw(void *g, int room) {
     void *client = NATIVE(pointer_fn, activity_client)(g);
     if (!client || PTR(client, CLIENT_GLOBALS) != g)
         return 0;
@@ -1789,11 +1915,64 @@ static int queue_redraw(void *g) {
     h->vtable = &h->handle;
     h->handle = redraw;
     h->globals = g;
+    h->room = room;
     NATIVE(void_fn, activity_ctor)(event);
     NATIVE(activity_init_fn, activity_init)(event, EVENT_ACTIVITY, 0);
-    atomic_store(&queued_at, monotonic_ns());
+    if (!room)
+        atomic_store(&queued_at, monotonic_ns());
     NATIVE(enqueue_fn, enqueue)(client, event, h);
     return 1;
+}
+static atomic_int room_watcher_started;
+static void request_room_redraw(void) {
+    void *g = atomic_load(&globals);
+    if (g && !atomic_exchange(&room_redraw_pending, 1) && !queue_redraw(g, 1))
+        atomic_store(&room_redraw_pending, 0);
+}
+static void *room_watcher(void *arg) {
+    (void)arg;
+    int fd = inotify_init1(IN_CLOEXEC);
+    if (fd < 0)
+        goto done;
+    if (inotify_add_watch(fd, ROOMS_DIR, IN_MOVED_TO | IN_CLOSE_WRITE | IN_DELETE) < 0)
+        goto done;
+    /* Catch changes between the first stock frame and installing the watch. */
+    request_room_redraw();
+    for (;;) {
+        _Alignas(struct inotify_event) char buffer[4096];
+        ssize_t n = read(fd, buffer, sizeof buffer);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        for (ssize_t pos = 0; pos < n;) {
+            const struct inotify_event *event = (const void *)(buffer + pos);
+            if (event->mask & IN_IGNORED)
+                goto done;
+            if ((event->mask & IN_Q_OVERFLOW) ||
+                (event->len && (!strcmp(event->name, "rooms.subtitle") || !strcmp(event->name, "rooms.status") ||
+                                !strcmp(event->name, "rooms.catalog"))))
+                request_room_redraw();
+            pos += sizeof *event + event->len;
+        }
+    }
+done:
+    if (fd >= 0)
+        close(fd);
+    atomic_store(&room_watcher_started, 0);
+    return 0;
+}
+static void start_room_watcher(void) {
+    if (atomic_load(&room_watcher_started) || !atomic_load(&globals) || access(ROOMS_DIR, F_OK))
+        return;
+    int (*initialized)(void) = dlsym(RTLD_DEFAULT, "PR_Initialized");
+    if (!initialized || !initialized() || atomic_exchange(&room_watcher_started, 1))
+        return;
+    pthread_t thread;
+    if (pthread_create(&thread, 0, room_watcher, 0))
+        atomic_store(&room_watcher_started, 0);
+    else
+        pthread_detach(thread);
 }
 unsigned eglSwapBuffers(void *display, void *surface) {
     static unsigned (*real)(void *, void *);
