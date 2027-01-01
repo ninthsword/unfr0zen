@@ -12,6 +12,20 @@ static int hinted_advance(const uint32_t *chars, int len, int size, void *ctx) {
 }
 
 int main(void) {
+    const char *catalog = "a\tPrimary\nab\tSecond\n";
+    assert(!room_is_non_primary("", "ab"));
+    assert(!room_is_non_primary(catalog, ""));
+    assert(!room_is_non_primary(catalog, "\r\n"));
+    assert(!room_is_non_primary("a\tOnly", "a"));
+    assert(!room_is_non_primary(catalog, "a"));
+    assert(room_is_non_primary(catalog, "ab"));
+    assert(room_is_non_primary(catalog, "ab\r\n"));
+    assert(!room_is_non_primary(catalog, "abc"));
+    assert(!room_is_non_primary("ab\tPrimary\nb\tSecond", "a"));
+    assert(!room_is_non_primary("\ninvalid\r\n\tNo ID\na\t\nab\tOnly", "ab"));
+    assert(room_is_non_primary("\r\na\tPrimary\ninvalid\nb\t\n\nab\tSecond", "ab"));
+    assert(!room_is_non_primary("a\tFirst\nab\tSecond\na\tDuplicate", "a"));
+
     char label[65];
     const char *rows = "ab\tWrong\na\tLiving 22.9/22.8\nb\tMaster";
     assert(room_label_lookup_catalog(rows, "a\n", label, sizeof label) && !strcmp(label, "Living 22.9/22.8"));

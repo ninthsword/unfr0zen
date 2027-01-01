@@ -425,6 +425,119 @@ fn sensor_getters(elf: &Elf, arm: &Arm, sampler: u32) -> Result<(u32, u32)> {
     Ok((temperature, humidity))
 }
 
+#[derive(Default)]
+struct RoomShortcut {
+    lookup_view: u32,
+    screen_lookup: u32,
+    settings_open: u32,
+    temp_lock_offset: u32,
+    temp_lock_active: u32,
+}
+
+/// The next direct call after materializing a string argument.
+fn calls_after(code: &[Ins], references: &[u32]) -> Vec<u32> {
+    let mut calls = Vec::new();
+    for (index, ins) in code.iter().enumerate().filter(|(_, i)| references.contains(&i.address)) {
+        let mut next = code[index + 1..].iter().take_while(|i| i.address - ins.address <= 20);
+        if let Some(call) = next.find(|i| matches!(i.name.as_str(), "b" | "bl" | "blx")) {
+            if call.name == "bl" {
+                calls.extend(call.ops.first().and_then(Op::imm));
+            }
+        }
+    }
+    calls
+}
+
+/// Both event handlers load the lock manager from globals into r0 and
+/// immediately call its predicate. Large offsets use an extra ADD.
+fn manager_calls(elf: &Elf, code: &[Ins], screen: bool) -> Vec<(u32, u32)> {
+    let mut calls = Vec::new();
+    for (index, pair) in code.windows(2).enumerate() {
+        let [load, call] = pair else { continue };
+        if load.name != "ldr" || load.ops[0].reg() != Some("r0") {
+            continue;
+        }
+        if call.name != "bl" || call.address != load.address + 4 {
+            continue;
+        }
+        let Some((base, disp, false)) = load.ops[1].mem() else { continue };
+        let Some(target) = call.ops[0].imm().filter(|&t| elf.text(t)) else { continue };
+        let Ok(low) = u32::try_from(disp) else { continue };
+        let mut before = code[..index].iter().rev();
+        let Some(prev) = before.next() else { continue };
+        let (source, globals, offset) = if prev.name == "add" && prev.ops[0].reg() == Some(base) {
+            let Some(reg) = prev.ops[1].reg() else { continue };
+            let Some(sum) = prev.ops.get(2).and_then(Op::imm).and_then(|high| high.checked_add(low)) else {
+                continue;
+            };
+            let Some(source) = before.next() else { continue };
+            (source, reg, sum)
+        } else {
+            (prev, base, low)
+        };
+        // The screen's globals are at SCREEN_GLOBALS (custom_screen.c).
+        // The view loads the same object through its own field.
+        if source.name != "ldr" || source.ops[0].reg() != Some(globals) {
+            continue;
+        }
+        let Some((object, field, false)) = source.ops[1].mem() else { continue };
+        if !matches!(object, "pc" | "sp") && (!screen || field == 0x3c) && offset > 0 && target != 0 {
+            calls.push((offset, target));
+        }
+    }
+    calls
+}
+
+fn room_shortcut(elf: &Elf, arm: &Arm, dial: &discovery::Dial, found: &discovery::Discovery) -> RoomShortcut {
+    let find = || -> Option<RoomShortcut> {
+        let slot = discovery::primary_vtable(elf, "16nlThermostatView").ok()? + 0x10;
+        discovery::relocated(elf, slot, "thermostat event").ok()?;
+        let view = arm.full_code(elf.read(slot).ok()?).ok()?;
+        let settings = discovery::string_address(elf, b"settingsview\0")?;
+        let refs = discovery::referencing_instructions(elf, settings);
+        let lookup_view = discovery::unique(calls_after(&view, &refs), "settings view lookup").ok()?;
+        // The settings builder also binds native_menu_lookup from the menu loop
+        // when it is absent from the common native API.
+        let screen_lookup = found
+            .native_api
+            .get("native_menu_lookup")
+            .copied()
+            .or_else(|| super::menu::insertion(elf, &[]).ok().map(|menu| menu.lookup))?;
+        if lookup_view == 0 || screen_lookup == 0 || !elf.text(lookup_view) || !elf.text(screen_lookup) {
+            return None;
+        }
+
+        // Use the menu's string pointer: other strings may end in "wifi".
+        let (list, names) = discovery::settings(elf).ok()?;
+        let wifi = elf.read(list + 4 * names.iter().position(|name| name == "wifi")? as u32).ok()?;
+        let wifi_refs = discovery::referencing_instructions(elf, wifi);
+        let mut helpers = Vec::new();
+        for function in refs.iter().filter_map(|&at| arm.enclosing(at)).collect::<std::collections::BTreeSet<_>>() {
+            let Ok(code) = arm.full_code(function) else { continue };
+            if calls_after(&code, &refs).contains(&lookup_view) {
+                helpers.extend(calls_after(&code, &wifi_refs));
+            }
+        }
+        let helper = discovery::unique(helpers, "Wi-Fi screen helper").ok()?;
+        let tails = arm.tails(helper).ok()?;
+        let settings_open = discovery::unique(tails.into_iter().filter(|&t| elf.text(t)), "settings opener").ok()?;
+        let opener = arm.body(settings_open).ok()?;
+        if settings_open == 0
+            || !virtual_calls(&opener).iter().any(|&(_, slot)| slot == 0x48)
+            || !opener.iter().any(|i| i.name == "ldr" && matches!(i.ops[1].mem(), Some((_, 0x20, false))))
+        {
+            return None;
+        }
+
+        let view_calls = manager_calls(elf, &view, false);
+        let dial_calls = manager_calls(elf, &arm.full_code(dial.event).ok()?, true);
+        let shared = dial_calls.into_iter().filter(|pair| view_calls.contains(pair));
+        let (temp_lock_offset, temp_lock_active) = discovery::unique(shared, "temperature lock").ok()?;
+        Some(RoomShortcut { lookup_view, screen_lookup, settings_open, temp_lock_offset, temp_lock_active })
+    };
+    find().unwrap_or_default()
+}
+
 /// The last bindings built, by the SHA-256 of their nlclient: a setup asks
 /// whether themes are supported, then for the bindings, of the same stock.
 static LAST: std::sync::Mutex<Option<(String, Vec<u8>)>> = std::sync::Mutex::new(None);
@@ -505,6 +618,14 @@ fn build_bindings(stock: &[u8], sha: &str) -> Result<Vec<u8>> {
         };
         lines.push((name.strip_prefix("native_").unwrap(), address));
     }
+    let shortcut = room_shortcut(&elf, &arm, dial, &found);
+    lines.extend([
+        ("lookup_view", shortcut.lookup_view),
+        ("screen_lookup", shortcut.screen_lookup),
+        ("settings_open", shortcut.settings_open),
+        ("temp_lock_offset", shortcut.temp_lock_offset),
+        ("temp_lock_active", shortcut.temp_lock_active),
+    ]);
     Ok(lines.iter().map(|(name, value)| format!("{name} {value:#x}\n")).collect::<String>().into_bytes())
 }
 
@@ -582,12 +703,46 @@ mod tests {
             "text_code",
             "weather_code",
             "fit_code",
+            "lookup_view",
+            "screen_lookup",
+            "settings_open",
+            "temp_lock_offset",
+            "temp_lock_active",
         ]
         .iter()
         .copied()
         .chain(NATIVES.iter().map(|n| n.strip_prefix("native_").unwrap()))
         {
             assert!(preload.contains(&format!("\"{name}\"")), "theme.c does not read {name}");
+        }
+    }
+
+    #[test]
+    fn gen3_6_5_14_binds_the_room_shortcut() {
+        let path = std::env::var_os("NLCLIENT_FIRMWARE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::Path::new(env!("UNFR0ZEN_ROOT")).join(".work/firmware"))
+            .join("nlclient-gen3-6.5-14");
+        let stock = match std::fs::read(&path) {
+            Ok(stock) => stock,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_none() =>
+            {
+                return
+            }
+            Err(e) => panic!("{}: {e}", path.display()),
+        };
+        let text = String::from_utf8(bindings(&stock).unwrap()).unwrap();
+        for (name, value) in [
+            ("lookup_view", 0xaad90),
+            ("screen_lookup", 0xaad20),
+            ("settings_open", 0x1b2028),
+            ("temp_lock_offset", 0x1964),
+            ("temp_lock_active", 0x335e8c),
+        ] {
+            let expected = format!("{name} {value:#x}");
+            assert!(text.lines().any(|line| line == expected), "missing {expected}");
         }
     }
 
@@ -646,7 +801,11 @@ mod tests {
             ] {
                 assert!(elf.text(elf.read(globals + values[name]).unwrap()), "{sample}: {name}");
             }
-            assert_eq!(text.lines().count(), 31 + NATIVES.len(), "{sample}");
+            for name in ["lookup_view", "screen_lookup", "settings_open", "temp_lock_active"] {
+                assert_eq!(values[name] == 0, values["temp_lock_offset"] == 0, "{sample}: {name}");
+                assert!(values[name] == 0 || elf.text(values[name]), "{sample}: {name}");
+            }
+            assert_eq!(text.lines().count(), 36 + NATIVES.len(), "{sample}");
         }
         if std::env::var_os("NLCLIENT_REQUIRE_FIRMWARE").is_some() {
             assert!(checked > 0, "missing modern theme firmware");

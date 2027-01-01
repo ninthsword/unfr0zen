@@ -258,6 +258,7 @@ DECLARE_LAYOUT(SECTIONS);
 #define MATTER_PAIRED        RUN "matter.paired"
 #define ROOM_REQUEST         RUN "room.request"
 #define ROOM_CATALOG         RUN "rooms.catalog"
+#define ROOMS_DIRECT         RUN "rooms.direct"
 #define ROOM_STATUS          RUN "rooms.status"
 #define ROOM_SUBTITLE        RUN "rooms.subtitle"
 #define THEME_REQUEST        RUN "theme.request"
@@ -1956,6 +1957,15 @@ static int screen_draw(void *screen, void *context) {
     return result;
 }
 static void title_thunk(void *part) { title((u8 *)part - SCREEN_THIRD_THIS); }
+#ifndef CUSTOM_LEGACY_ABI
+static int file_exists(const char *path) {
+    void *file = native_fopen(path, "r");
+    if (!file)
+        return 0;
+    native_fclose(file);
+    return 1;
+}
+#endif
 static void enter_screen(void *screen) {
     struct custom_state *s = state(raw_layer(screen));
     s->drawn = 0;
@@ -1963,6 +1973,11 @@ static void enter_screen(void *screen) {
     s->active = 1;
     s->exit_home = 0;
     s->flow.page = s->flow.root;
+#ifndef CUSTOM_LEGACY_ABI
+    s->flow.rooms_direct = s->flow.root == CUSTOM_ROOMS && file_exists(ROOMS_DIRECT);
+#else
+    s->flow.rooms_direct = 0;
+#endif
     s->flow.action_failed = 0;
     load_image(raw_layer(screen));
     native_screen_enter(screen);
@@ -1972,6 +1987,7 @@ static void enter_screen(void *screen) {
 static void exit_screen(void *screen) {
     struct custom_state *s = state(raw_layer(screen));
     s->active = 0;
+    s->flow.rooms_direct = 0;
     s->exit_home = 0;
     stop_refresh(raw_layer(screen));
     for (int i = 0; i < ACTIVITY_FRAMES; i++) {

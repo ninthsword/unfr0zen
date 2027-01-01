@@ -114,6 +114,7 @@ struct custom_flow {
     int action_failed;
     int theme_count;
     int room_count;
+    int rooms_direct;
     int hold_minutes;
     int hold_fraction;
     /* Matter has a controller: pairing asks before forgetting it. */
@@ -308,7 +309,7 @@ static int custom_choose(struct custom_flow *flow, int choice, int (*request)(in
         }
     } else if (flow->page == CUSTOM_ROOMS) {
         if (choice == flow->room_count)
-            return custom_back_choice(flow);
+            return flow->rooms_direct ? CHOOSE_HOME : custom_back_choice(flow);
         flow->action_failed = request(REQUEST_ROOM + choice, context) != 0;
         return flow->action_failed ? CHOOSE_STAY : CHOOSE_HOME;
     } else if (flow->page == CUSTOM_THEMES) {

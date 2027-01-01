@@ -51,6 +51,7 @@
 #define ROOMS_DIR         "/var/run/unfr0zen"
 #define ROOMS_SUBTITLE    ROOMS_DIR "/rooms.subtitle"
 #define ROOMS_STATUS      ROOMS_DIR "/rooms.status"
+#define ROOMS_DIRECT      ROOMS_DIR "/rooms.direct"
 #define ROOMS_CATALOG     ROOMS_DIR "/rooms.catalog"
 /* nestlocal's files (crates/nestlocal/src/nlclient/theme.rs). */
 #define MARKER            "/var/run/unfr0zen/theme-marker.png"
@@ -140,6 +141,7 @@
 
 /* nlclient's events and their size. */
 #define EVENT_SIZE     16
+#define EVENT_BACK     0x40000006u
 #define EVENT_WHEEL    0x40000004
 #define EVENT_ACTIVITY 0x40000005
 
@@ -157,6 +159,7 @@ typedef float (*float_fn)(void *);
 typedef void (*void_fn)(void *);
 typedef void *(*pointer_fn)(void *);
 typedef void *(*new_fn)(unsigned);
+typedef void (*open_screen_fn)(void *, const char *);
 typedef void *(*lookup_fn)(void *, const char *);
 typedef void *(*image_load_fn)(const char *, int *);
 typedef void (*activity_init_fn)(void *, unsigned, unsigned);
@@ -186,6 +189,7 @@ static uintptr_t target_slot, fahrenheit_slot, low_slot, high_slot, mode_slot, o
 static uintptr_t clock_format_field;
 /* The places tenths.h changes in nlclient's code; 0 where not found. */
 static uintptr_t click_code, split_code, figure_code, text_code, weather_code, fit_code;
+static uintptr_t lookup_view, screen_lookup, settings_open, temp_lock_offset, temp_lock_active;
 static const struct {
     const char *name;
     uintptr_t *value;
@@ -232,9 +236,14 @@ static const struct {
     {"text_code", &text_code},
     {"weather_code", &weather_code},
     {"fit_code", &fit_code},
+    {"lookup_view", &lookup_view},
+    {"screen_lookup", &screen_lookup},
+    {"settings_open", &settings_open},
+    {"temp_lock_offset", &temp_lock_offset},
+    {"temp_lock_active", &temp_lock_active},
 };
 /* The names before click_code. */
-#define REQUIRED (sizeof(names) / sizeof(names[0]) - 6)
+#define REQUIRED (sizeof(names) / sizeof(names[0]) - 11)
 
 /* --- GLES2 ------------------------------------------------------------------ */
 #define GL_FRONT                              0x0404
@@ -1984,8 +1993,40 @@ unsigned eglSwapBuffers(void *display, void *surface) {
     start_ticker();
     return result;
 }
+static int active_room_is_non_primary(void) {
+    char id[129], rows[16 * (128 + 1 + 64 + 1) + 1];
+    read_room_file(ROOMS_STATUS, id, sizeof id);
+    read_room_file(ROOMS_CATALOG, rows, sizeof rows);
+    return room_is_non_primary(rows, id);
+}
+static int temp_lock_is_active(void *g) {
+    if (!temp_lock_offset || !temp_lock_active)
+        return 1;
+    void *lock = PTR(g, temp_lock_offset);
+    return lock && NATIVE(int_fn, temp_lock_active)(lock) != 0;
+}
+static int open_rooms_directly(void *g) {
+    if (!lookup_view || !screen_lookup || !settings_open || temp_lock_is_active(g))
+        return 0;
+    if (!NATIVE(lookup_fn, screen_lookup)(g, "unfr0zenrooms"))
+        return 0;
+    void *sv = NATIVE(lookup_fn, lookup_view)(g, "settingsview");
+    if (!sv || PTR(sv, 0) != (void *)(base + settings_view_vtable))
+        return 0;
+    /* The Settings opener calls enter_screen synchronously. */
+    int fd = open(ROOMS_DIRECT, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0)
+        close(fd);
+    NATIVE(open_screen_fn, settings_open)(sv, "unfr0zenrooms");
+    unlink(ROOMS_DIRECT);
+    return 1;
+}
 /* The thermostat screen's events: a turn of the ring tells the theme at once. */
 static int event(void *screen, void *input, void *target) {
+    void *g = atomic_load(&globals);
+    if (g && NATIVE(unsigned_fn, event_type)(input) == EVENT_BACK && owns_home(g) && active_room_is_non_primary() &&
+        open_rooms_directly(g))
+        return RESULT_REDRAW;
     int result = NATIVE(event_fn, dial_event)(screen, input, target);
     if (owns_home(atomic_load(&globals)) && NATIVE(unsigned_fn, event_type)(input) == EVENT_WHEEL) {
         wheel();
@@ -2206,8 +2247,7 @@ static void bind_humidity(void) {
     code_protection(snap, SNAP_WORDS, closed);
     code_protection(most, 1, closed);
 }
-/* Every binding, from BINDINGS; false (and nothing hooked) for any missing but
- * the places of tenths.h, which bindings of an earlier setup do not have. */
+/* Earlier setups may omit the tenths, weather and room shortcut bindings. */
 static int read_bindings(void) {
     FILE *file = fopen(BINDINGS, "r");
     if (!file)
@@ -2260,6 +2300,7 @@ __attribute__((constructor)) static void init(void) {
     exe[length] = 0;
     if (strcmp(exe, "/nestlabs/sbin/nlclient"))
         return;
+    unlink(ROOMS_DIRECT);
     unload_from_children();
     profiling = access(PROFILE, F_OK) == 0;
     benching = access(BENCH, F_OK) == 0;

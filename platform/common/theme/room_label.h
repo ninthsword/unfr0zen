@@ -32,6 +32,29 @@ static int room_label_lookup_catalog(const char *catalog, const char *active_id,
     return 0;
 }
 
+static int room_is_non_primary(const char *catalog, const char *active_id) {
+    size_t id = strlen(active_id);
+    while (id && (active_id[id - 1] == '\r' || active_id[id - 1] == '\n'))
+        id--;
+    if (!id)
+        return 0;
+    int count = 0, matched = 0, is_primary = 0;
+    while (*catalog) {
+        size_t line = strcspn(catalog, "\r\n");
+        size_t tab = strcspn(catalog, "\t\r\n");
+        if (tab && tab + 1 < line) {
+            int same = tab == id && !memcmp(catalog, active_id, id);
+            if (!count)
+                is_primary = same;
+            matched |= same;
+            count++;
+        }
+        catalog += line;
+        catalog += strspn(catalog, "\r\n");
+    }
+    return count >= 2 && matched && !is_primary;
+}
+
 static int room_label_decode(const char *utf8, uint32_t *out, int max_chars) {
     const unsigned char *p = (const unsigned char *)utf8;
     int n = 0;

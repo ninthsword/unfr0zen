@@ -378,8 +378,10 @@ over MQTT with `set/remote_rooms`. Under `/var/run/unfr0zen`, nestlocal
 writes `rooms.catalog` (one `id<TAB>label` per line), the selected ID in
 `rooms.status` and the menu subtitle in `rooms.subtitle`. The screen
 renames the chosen ID into `room.request` and returns directly to the
-thermostat dial. BACK returns to the Settings carousel. If the request
-fails, ROOMS stays open and displays the error.
+thermostat dial. BACK returns to the Settings carousel when entered from
+Settings. Holding the ring on a non-primary room's dial opens ROOMS with
+`rooms.direct` present during entry, so BACK also returns to the dial.
+If the request fails, ROOMS stays open and displays the error.
 Home Assistant acknowledges `remote_room_pick` by sending the catalog
 again with that ID active.
 

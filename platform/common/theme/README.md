@@ -21,6 +21,13 @@ falling back to the label in `rooms.catalog` for the ID in `rooms.status`.
 It needs the weather bindings to measure the caption. An inotify watch
 requests a redraw on changes without polling or waking the display.
 
+Holding the ring on the main dial opens ROOMS directly when the active ID
+matches a valid catalog entry other than the first (primary) room. The
+Quick Menu must be hidden, temperature lock inactive and the ROOMS screen
+registered. Otherwise nlclient handles the hold as usual, including any PIN
+prompt. The preload creates `rooms.direct` only for the synchronous Settings
+call so BACK returns to the dial.
+
 ## How the theme is drawn
 
 The dial's draw places a marker image the display's size
@@ -109,9 +116,15 @@ humidity. The framebuffer handover identifies the software renderer. The
 control model's leaf, setpoint, unit and mode getters are identified by
 the stock temperature figures and ring event handler. The preload obtains
 the panel size from the loaded marker, which nestlocal generates at the
-device's display resolution. Missing or ambiguous bindings fail at setup. The preload
+device's display resolution. Missing or ambiguous required bindings fail at setup. The preload
 hooks nothing without a complete `/etc/unfr0zen/theme.bindings` (`name value`
 lines) or when a vtable slot does not hold the stock method it names.
+
+The room shortcut uses `lookup_view` to find Settings, `screen_lookup` to
+check registration and `settings_open` to enter ROOMS. The stock dial and
+thermostat view share the lock manager field (`temp_lock_offset`) and PIN
+predicate (`temp_lock_active`). If any of these five optional bindings is
+missing or ambiguous, all five are zero and the shortcut is disabled.
 
 The preload also changes three places in nlclient's code (`tenths.h`), so that
 with `stock_temperature_rounding` off the stock dial shows its setpoint and

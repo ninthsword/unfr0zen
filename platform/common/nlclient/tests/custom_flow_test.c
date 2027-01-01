@@ -355,6 +355,15 @@ int main(void) {
     assert(custom_choose(&f, 16, request, 0) == CHOOSE_EXIT && last == REQUEST_ROOM && !f.action_failed);
     fail = 0;
     assert(custom_choose(&f, 15, request, 0) == CHOOSE_HOME && last == REQUEST_ROOM + 15 && !f.action_failed);
+    f.rooms_direct = 1;
+    fail = 1;
+    assert(custom_choose(&f, 1, request, 0) == CHOOSE_STAY && last == REQUEST_ROOM + 1 && f.action_failed);
+    last = -1;
+    assert(custom_choose(&f, f.room_count, request, 0) == CHOOSE_HOME && last == -1 && !f.action_failed);
+    fail = 0;
+    assert(custom_choose(&f, 2, request, 0) == CHOOSE_HOME && last == REQUEST_ROOM + 2 && !f.action_failed);
+    f.rooms_direct = 0;
+    assert(custom_choose(&f, f.room_count, request, 0) == CHOOSE_EXIT && last == REQUEST_ROOM + 2);
     /* Themes: a choice asks for it and leaves, as Back does; a failed one stays. */
     f = (struct custom_flow){.page = CUSTOM_THEMES, .root = CUSTOM_THEMES, .theme_count = 4};
     for (int choice = 0; choice < f.theme_count; choice++) {
