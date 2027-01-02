@@ -41,8 +41,9 @@ fn tenths(celsius: f64) -> Option<i8> {
 
 /// A command's offset, °C, in tenths.
 pub fn parse(arg: &str) -> Result<i8, String> {
-    let offset = arg.trim().parse().ok().and_then(tenths);
-    offset.ok_or_else(|| format!("{arg:?} is no offset from -5 to 5 °C in steps of 0.1"))
+    let limits = celsius(*RANGE.start())..=celsius(*RANGE.end());
+    let offset = arg.trim().parse::<f64>().ok().filter(|v| limits.contains(v)).map(|v| (v * 10.0).round() as i8);
+    offset.ok_or_else(|| format!("{arg:?} is no offset from -5 to 5 °C"))
 }
 
 /// The offset stored, tenths of a °C; 0 for none.
@@ -193,7 +194,9 @@ mod tests {
             assert_eq!(parse(&celsius(t).to_string()), Ok(t));
         }
         assert_eq!(parse("+2.50\n"), Ok(25));
-        for refused in ["-6", "5.05", "1.23", "1e9", "NaN", "2 C", " "] {
+        assert_eq!(parse("0.55"), Ok(6));
+        assert_eq!(parse("-0.55"), Ok(-6));
+        for refused in ["-6", "5.01", "-5.01", "inf", "-inf", "1e9", "NaN", "2 C", " "] {
             assert!(parse(refused).is_err(), "{refused:?}");
         }
     }
@@ -203,6 +206,7 @@ mod tests {
         assert_eq!(stored(&fields! {}), 0);
         assert_eq!(stored(&fields! {FIELD => -1.5}), -15);
         assert_eq!(stored(&fields! {FIELD => 5.1}), 0);
+        assert_eq!(stored(&fields! {FIELD => 0.5556}), 0);
     }
 
     #[test]

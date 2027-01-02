@@ -1224,10 +1224,17 @@ fn the_calibration_is_offered_where_nlclient_takes_it_and_the_backplate_stays_it
     b.calibration.update(Some("812 0 0"));
     assert!(announced(&b));
     assert_eq!(state(&b)["backplate_temperature_offset"], json!(0));
+    for (arg, expected) in [("0.5556", 0.6), ("-0.5556", -0.6), ("5.0", 5.0)] {
+        b.apply("mqtt", "backplate_temperature_offset", arg).unwrap();
+        assert_eq!(b.store.get("device.S").unwrap().value[FIELD].as_f64(), Some(expected));
+    }
+    for arg in ["5.1", "-5.1", "NaN"] {
+        assert!(b.apply("mqtt", "backplate_temperature_offset", arg).is_err(), "{arg}");
+    }
+
     b.apply("test", "backplate_temperature_offset", "-1.5").unwrap();
     assert_eq!(b.store.get("device.S").unwrap().value[FIELD], json!(-1.5));
     assert_eq!(state(&b)["backplate_temperature_offset"], json!(-1.5));
-    assert!(b.apply("test", "backplate_temperature_offset", "5.1").is_err());
 
     // nlclient's bucket has the corrected reading, its state file the backplate's.
     b.calibration.update(Some("812 -15 2550"));
@@ -1237,4 +1244,107 @@ fn the_calibration_is_offered_where_nlclient_takes_it_and_the_backplate_stays_it
     let own = crate::fields! {"backplate_temperature" => 25.4};
     b.store.merge("device.S", &own, 0, 0, true);
     assert_eq!(state(&b)["backplate_temperature"], b.shown(&own, &sh)["backplate_temperature"]);
+}
+
+#[test]
+fn discovery_matches_home_assistant_component_schemas_and_emitted_states() {
+    use crate::nlclient::eventlog::Reader;
+    use crate::thermostat::opentherm::Status;
+
+    let (dev, sh) = everything();
+    for version in [None, Some("v0.6.8-rc7")] {
+        let b = test_bridge();
+        b.attach_updates(crate::update::Updates::for_test(version));
+        b.calibration.update(Some("812 0 0"));
+        b.band.set_shown(Some(crate::nlclient::band::Shown { heat: Some(0.39), cool: Some(0.28) }));
+        let _ = b.motion.set(crate::thermostat::motion::counting().0);
+        b.opentherm.show_status(Status::Idle);
+        let paired = "kryptonite.18B4300000000001";
+        b.store.merge("rcs_settings.S", &fields! {"associated_rcs_sensors" => [paired]}, 0, 0, true);
+        b.announce(&dev, &sh);
+        let configs = b.mqtt.announced.lock().unwrap().clone().unwrap();
+        let mut origin = json!({"name":"unfr0zen (nestlocal)", "url":"https://github.com/ninthsword/unfr0zen"});
+        if let Some(sw) = version {
+            origin["sw"] = json!(sw);
+        }
+        for (topic, payload) in &configs {
+            let config: Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(config["origin"], origin, "{topic}");
+            if topic.starts_with("homeassistant/select/") {
+                assert!(config.get("unit_of_measurement").is_none(), "{topic}");
+            }
+            if topic.starts_with("homeassistant/button/") {
+                assert!(config.get("state_topic").is_none(), "{topic}");
+            }
+        }
+        let config = |component: &str, key: &str| {
+            serde_json::from_str::<Value>(&configs[&format!("homeassistant/{component}/nestlocal_s/{key}/config")])
+                .unwrap()
+        };
+        assert_eq!(config("sensor", "sensor_18b4300000000001_temperature")["device"]["via_device"], "nestlocal_s");
+        assert_eq!(config("update", "unfr0zen")["device_class"], "firmware");
+        for key in ["fan_timer_duration", "fan_schedule_minutes"] {
+            assert!(config("select", key)["options"].is_array());
+        }
+        for key in ["hold_renew", "filter_reset", "wake_screen", "motion", "clear_schedule"] {
+            assert!(config("button", key)["command_topic"].is_string());
+        }
+        for key in ["backplate_temperature_offset", "heat_band", "cool_band"] {
+            assert_eq!(config("number", key)["device_class"], "temperature_delta", "{key}");
+        }
+        for key in ["screen_timeout", "hold_duration", "hot_water_boost"] {
+            assert_eq!(config("number", key)["device_class"], "duration", "{key}");
+        }
+        assert_eq!(config("number", "target_humidity")["device_class"], "humidity");
+
+        let options = |key: &str, expected: Value| {
+            let sensor = config("sensor", key);
+            assert_eq!(sensor["device_class"], "enum", "{key}");
+            assert_eq!(sensor["options"], expected, "{key}");
+            sensor["options"].as_array().unwrap().clone()
+        };
+        let actions = options("hvac_action", json!(["off", "heating", "cooling", "fan", "idle"]));
+        for (expected, shared) in actions.iter().zip([
+            fields! {"target_temperature_type" => "off"},
+            fields! {"target_temperature_type" => "heat", "hvac_heater_state" => true},
+            fields! {"target_temperature_type" => "cool", "hvac_ac_state" => true},
+            fields! {"target_temperature_type" => "range", "hvac_fan_state" => true},
+            sh.clone(),
+        ]) {
+            assert_eq!(&b.shown(&dev, &shared)["action"], expected);
+        }
+
+        let sources = options("temperature_source", json!(["backplate", "sensor", "external"]));
+        let source = || b.shown(&dev, &sh)["temperature_source"].clone();
+        assert_eq!(source(), sources[0]);
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S");
+        b.readings.line(&format!(r#"{now} KR1Data "{paired}" 21.5"#));
+        crate::sensor::select(&b.store, "S", paired);
+        b.store.confirm("rcs_settings.S", b.store.get("rcs_settings.S").unwrap().revision);
+        assert_eq!(source(), sources[1]);
+        let dir = tempfile::tempdir().unwrap();
+        let sensor = crate::thermostat::bridge::tests::external_sensor(&b, dir.path());
+        sensor.set(21.5).unwrap();
+        b.select_paired(sensor.bucket.strip_prefix("kryptonite.").unwrap()).unwrap();
+        sensor.due().unwrap();
+        b.store.confirm("rcs_settings.S", b.store.get("rcs_settings.S").unwrap().revision);
+        assert_eq!(source(), sources[2]);
+
+        let statuses = options(
+            "opentherm_supply_write_status",
+            json!(["idle", "unchanged", "sent", "confirmed", "refused", "unknown", "blocked"]),
+        );
+        for (expected, status) in statuses.iter().zip([
+            Status::Idle,
+            Status::Unchanged,
+            Status::Sent,
+            Status::Confirmed,
+            Status::Refused,
+            Status::Unknown,
+            Status::Blocked,
+        ]) {
+            b.opentherm.show_status(status);
+            assert_eq!(&b.shown(&dev, &sh)["opentherm_supply_write_status"], expected);
+        }
+    }
 }

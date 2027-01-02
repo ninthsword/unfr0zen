@@ -76,6 +76,13 @@ impl Bridge {
         }
         let st = format!("{}/state", self.mqtt.base);
         let set = format!("{}/set/", self.mqtt.base);
+        let mut origin = fields! {
+            "name" => "unfr0zen (nestlocal)",
+            "url" => "https://github.com/ninthsword/unfr0zen",
+        };
+        if let Some(sw) = self.updates().and_then(|u| u.installed()) {
+            origin.insert("sw".into(), sw.into());
+        }
         let mut configs = BTreeMap::new(); // discovery topic -> config
         let mut add = |component: &str, key: &str, name: &str, extra: Fields| {
             let mut c = fields! {
@@ -83,6 +90,7 @@ impl Bridge {
                 "unique_id" => format!("{id}_{key}"),
                 "default_entity_id" => format!("{component}.{root}_{key}"),
                 "device" => Value::Object(device.clone()),
+                "origin" => Value::Object(origin.clone()),
                 "availability_topic" => format!("{}/availability", self.mqtt.base),
                 "state_topic" => st.clone(),
                 // Commands at QoS 1, which the broker queues for the unit's
@@ -199,7 +207,11 @@ impl Bridge {
                 "sensor",
                 "temperature_source",
                 "Temperature source",
-                fields! {"value_template" => tmpl("temperature_source"), "entity_category" => "diagnostic", "icon" => "mdi:thermometer-lines"},
+                fields! {
+                    "value_template" => tmpl("temperature_source"), "entity_category" => "diagnostic",
+                    "icon" => "mdi:thermometer-lines", "device_class" => "enum",
+                    "options" => vec!["backplate", "sensor", "external"],
+                },
             );
         }
         sensor(&mut add, "battery", "Battery", "%", "battery", diag());
@@ -226,7 +238,15 @@ impl Bridge {
         for (key, name) in times {
             add("sensor", key, name, fields! {"value_template" => tmpl(key), "device_class" => "timestamp"});
         }
-        add("sensor", "hvac_action", "HVAC action", fields! {"value_template" => tmpl("action"), "icon" => "mdi:hvac"});
+        add(
+            "sensor",
+            "hvac_action",
+            "HVAC action",
+            fields! {
+                "value_template" => tmpl("action"), "icon" => "mdi:hvac", "device_class" => "enum",
+                "options" => vec!["off", "heating", "cooling", "fan", "idle"],
+            },
+        );
         add(
             "sensor",
             "local_ip",
@@ -345,6 +365,7 @@ impl Bridge {
             fields! {
                 "value_template" => tmpl("hold_duration"), "command_topic" => format!("{set}hold_duration"),
                 "min" => 1, "max" => 1440, "step" => 1, "unit_of_measurement" => "min", "mode" => "box",
+                "device_class" => "duration",
                 "icon" => "mdi:timer-edit-outline",
             },
         );
@@ -353,6 +374,7 @@ impl Bridge {
             "hold_renew",
             "Start or renew hold",
             fields! {
+                "state_topic" => Value::Null,
                 "command_topic" => format!("{set}hold"), "payload_press" => "ON", "icon" => "mdi:timer-refresh-outline",
             },
         );
@@ -400,6 +422,7 @@ impl Bridge {
                     "value_template" => tmpl("hot_water_boost"),
                     "command_topic" => format!("{set}hot_water_boost"),
                     "min" => 0, "max" => HOT_WATER_BOOST_MAX_MINUTES, "step" => 1, "mode" => "box",
+                    "device_class" => "duration",
                     "unit_of_measurement" => "min",
                     "icon" => "mdi:water-boiler-alert",
                 },
@@ -462,7 +485,8 @@ impl Bridge {
         }
         if self.calibration.offered() {
             use crate::nlclient::calibration::{celsius, RANGE};
-            // Not the temperature class: in °F it would show no offset as 32.
+            // When the user picks °F, Home Assistant's TemperatureDeltaConverter
+            // scales the offset by 1.8 without adding 32.
             let (min, max) = (celsius(*RANGE.start()), celsius(*RANGE.end()));
             number_entity(
                 &mut add,
@@ -472,7 +496,7 @@ impl Bridge {
                 max,
                 0.1,
                 "°C",
-                "",
+                "temperature_delta",
             );
         }
         // The temperature lock: on once a PIN is set, and the range it keeps
@@ -562,7 +586,7 @@ impl Bridge {
                 *humidity.end(),
                 f64::from(self.target_humidity_step()),
                 "%",
-                "",
+                "humidity",
             );
             sw(&mut add, "target_humidity_enabled", "Humidity control", "mdi:water-percent");
         }
@@ -573,6 +597,7 @@ impl Bridge {
                 "filter_reset",
                 "Reset filter",
                 fields! {
+                    "state_topic" => Value::Null,
                     "command_topic" => format!("{set}filter_reset"),
                     "entity_category" => "config",
                     "icon" => "mdi:air-filter",
@@ -588,7 +613,6 @@ impl Bridge {
                     "value_template" => tmpl("fan_timer_duration"),
                     "command_topic" => format!("{set}fan_timer_duration"),
                     "options" => vec!["15", "30", "45", "60", "120", "240", "480", "720"],
-                    "unit_of_measurement" => "min",
                     "entity_category" => "config",
                     "icon" => "mdi:fan-clock",
                 },
@@ -602,7 +626,6 @@ impl Bridge {
                     "value_template" => tmpl("fan_schedule_minutes"),
                     "command_topic" => format!("{set}fan_schedule_minutes"),
                     "options" => FAN_SCHEDULE_MINUTES.iter().map(|m| m.to_string()).collect::<Vec<_>>(),
-                    "unit_of_measurement" => "min/h",
                     "entity_category" => "config",
                     "icon" => "mdi:fan-clock",
                 },
@@ -643,7 +666,7 @@ impl Bridge {
             *crate::nlclient::screen::SECONDS.end() as f64,
             5.0,
             "s",
-            "",
+            "duration",
         );
         sw(&mut add, "screen_always_on", "Screen always on", "mdi:monitor-shimmer");
         add(
@@ -681,6 +704,7 @@ impl Bridge {
                         "min" => num(LOWEST),
                         "max" => num(HIGHEST),
                         "step" => num(0.01),
+                        "device_class" => "temperature_delta",
                         "unit_of_measurement" => "°C",
                         "entity_category" => "config",
                         "icon" => "mdi:arrow-expand-vertical",
@@ -694,6 +718,7 @@ impl Bridge {
             "wake_screen",
             "Wake screen",
             fields! {
+                "state_topic" => Value::Null,
                 "command_topic" => format!("{set}wake_screen"),
                 "icon" => "mdi:gesture-tap-button",
             },
@@ -704,6 +729,7 @@ impl Bridge {
                 "motion",
                 "Motion",
                 fields! {
+                    "state_topic" => Value::Null,
                     "command_topic" => format!("{set}motion"),
                     "icon" => "mdi:motion-sensor",
                 },
@@ -714,6 +740,7 @@ impl Bridge {
             "clear_schedule",
             "Clear Nest schedule",
             fields! {
+                "state_topic" => Value::Null,
                 "command_topic" => format!("{set}clear_schedule"),
                 "entity_category" => "config",
                 "icon" => "mdi:calendar-remove",
@@ -822,7 +849,9 @@ impl Bridge {
                     "opentherm_supply_write_status",
                     "Supply limit write status",
                     fields! {
-                        "device"=>Value::Object(boiler.clone()),"entity_category"=>"diagnostic","value_template"=>tmpl("opentherm_supply_write_status")
+                        "device"=>Value::Object(boiler.clone()),"entity_category"=>"diagnostic","value_template"=>tmpl("opentherm_supply_write_status"),
+                        "device_class" => "enum",
+                        "options" => vec!["idle", "unchanged", "sent", "confirmed", "refused", "unknown", "blocked"],
                     },
                 );
             }

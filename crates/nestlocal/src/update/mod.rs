@@ -68,6 +68,7 @@ pub struct Release {
     pub bundle: Option<String>,
 }
 
+#[cfg_attr(test, derive(Default))]
 pub struct Updates {
     device: &'static str,
     installed: Option<String>,
@@ -227,6 +228,11 @@ pub fn release(description: &Value, device: &str) -> Option<Release> {
 }
 
 impl Updates {
+    #[cfg(test)]
+    pub fn for_test(version: Option<&str>) -> Arc<Self> {
+        Arc::new(Self { installed: version.map(str::to_owned), ..Self::default() })
+    }
+
     pub fn new(device: &'static str, releases: &str, store: &Path) -> Arc<Updates> {
         // A download a restart cut short.
         let _ = std::fs::remove_file(DOWNLOAD);

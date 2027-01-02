@@ -7,6 +7,8 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::Value;
 
 mod live;
+#[cfg(test)]
+pub use live::Status;
 
 use crate::cloud::json::{num, Fields};
 use crate::nlclient::eventlog::Reader;
@@ -435,6 +437,13 @@ pub struct Watch {
 }
 
 impl Watch {
+    #[cfg(test)]
+    pub fn show_status(&self, status: Status) {
+        let mut shown = self.shown.lock().unwrap();
+        shown.values.insert("opentherm_capable".into(), true.into());
+        shown.live_status = Some(status.name());
+    }
+
     pub fn settings(&self, path: PathBuf) {
         let _ = self.settings.set(path);
         self.live.get_or_init(|| Mutex::new(live::Live::new()));
